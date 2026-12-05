@@ -30,6 +30,10 @@ Test what a user can see through the command, in `tests/test_command.py`; test a
 
 The tests stub systemd. A change to how staymux works with logind, lingering or scopes needs a try on a disposable VM too; say in the pull request what you ran there and what you saw.
 
+## Private information
+
+Keep private information out of commits, branch names, pull requests, issues and comments. Review the diff and pull request text before every push. Keep working notes outside the checkout, ignored files included.
+
 ## Releasing
 
 Versions follow MAJOR.MINOR.PATCH: MAJOR for changes that break existing use or leave running servers behind, MINOR for new features, PATCH for fixes. A pull request that changes what users see adds a line to CHANGELOG.md under an `## Unreleased` heading at the top, starting that heading if it isn't there yet.

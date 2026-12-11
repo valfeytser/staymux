@@ -1,10 +1,10 @@
 """Run staymux as a command, as its user would, and check what they see: attaching, listing, the messages.
 
 Each test gets a host of its own: a private /run/user/$UID, a home with a tmux.conf that pins what panes run, and
-tests/host first on PATH, where stubs stand in for systemd, logind and the PID namespace, and tests/host/staymux runs
-staymux itself (it says why it stands in for the kernel's cgroups too). tmux is real. The stubs keep their state in
-the test's host folder: calls (every call), unexpected (calls staymux has no business making, which fail the test),
-linger, policy, run-fails, pid-ns and cgroups, each described in the stub that reads it.
+tests/host first on PATH, where stubs stand in for systemd and logind, and tests/host/staymux runs staymux itself (it
+says why it stands in for the kernel's cgroups too). tmux is real. The stubs keep their state in the test's host
+folder: calls (every call), unexpected (calls staymux has no business making, which fail the test), linger, policy,
+run-fails and cgroups, each described in the stub that reads it.
 """
 
 import contextlib
@@ -184,16 +184,11 @@ class Host:
         self.state = tmp_path / "host"
         (self.state / "cgroup").mkdir(parents=True)
         (self.state / "linger").write_text(f"{UID}\n")
-        self.pid_namespace("initial")
         self.home = tmp_path / "home"
         self.home.mkdir()
         (self.home / ".tmux.conf").write_text(TMUX_CONF)
         self.terminals = []
         self.panes = 0
-
-    def pid_namespace(self, which):
-        """Say which PID namespace staymux runs in: initial, child or unknown (see tests/host/readlink)."""
-        (self.state / "pid-ns").write_text(f"{which}\n")
 
     def cgroups(self, layout):
         """Say how /proc/PID/cgroup reads, "{cgroup}" standing for the process's cgroup (see tests/host/staymux)."""
@@ -333,9 +328,8 @@ def host(tmp_path):
 
 
 def test_a_shell_left_with_the_tmux_of_a_server_that_has_gone_attaches_to_a_new_one(host):
-    # After a crash a shell outside staymux can still carry $TMUX naming its socket. In the initial PID namespace a
-    # server that isn't visible has gone, so staymux acts as it would outside tmux, rather than list sessions to
-    # switch to from a pane that isn't there.
+    # After a crash a shell outside staymux can still carry $TMUX naming its socket. With no server answering,
+    # staymux acts as it would outside tmux, rather than list sessions to switch to from a pane that isn't there.
     terminal = host.terminal(TMUX=f"{SOCK},{gone_pid()},0", TMUX_PANE="%0")
     assert terminal.attached() == HOSTNAME, terminal.text()
     status, shown = terminal.finish()
@@ -344,15 +338,15 @@ def test_a_shell_left_with_the_tmux_of_a_server_that_has_gone_attaches_to_a_new_
     assert "Switch with" not in shown
 
 
-@pytest.mark.parametrize("pid_namespace", ["child", "unknown"])
-def test_a_shell_in_another_pid_namespace_trusts_the_tmux_of_a_server_it_cannot_see(host, pid_namespace):
-    # There, as in a sandbox started from a pane, the server may run outside, out of sight, so the shell still counts
-    # as inside staymux: plain staymux lists the sessions to switch to, none here, rather than start a second server.
-    host.pid_namespace(pid_namespace)
-    result = host.run(TMUX=f"{SOCK},{gone_pid()},0", TMUX_PANE="%0")
-    assert (result.returncode, result.stderr) == (0, "")
-    assert result.stdout == "  NAME  WINDOWS  CLIENTS  CREATED\n\nSwitch with: staymux NAME\n"
-    assert host.sessions() == []
+def test_a_shell_left_with_the_tmux_of_an_earlier_server_attaches_to_the_one_running_now(host):
+    # $TMUX names a server that has gone, and another now answers: switch-client would act on no client of this
+    # shell, so it counts as outside staymux, and plain staymux attaches to the one session.
+    host.started("alpha")
+    terminal = host.terminal(TMUX=f"{SOCK},{gone_pid()},0", TMUX_PANE="%0")
+    assert terminal.attached() == "alpha", terminal.text()
+    status, shown = terminal.finish()
+    assert status == 0, shown
+    assert "Switch with" not in shown
 
 
 def test_staymux_in_a_pane_lists_the_sessions_marking_its_own_and_switches_to_another(host):
@@ -370,17 +364,6 @@ def test_staymux_in_a_pane_lists_the_sessions_marking_its_own_and_switches_to_an
     status, shown = terminal.finish()
     assert status == 0, shown
     assert "[detached (from session beta)]" in shown
-
-
-def test_a_process_that_only_inherited_the_tmux_of_a_running_server_attaches_as_from_outside(host):
-    # Started from a pane and since moved away, such as an editor's terminal: switch-client would act on the pane's
-    # client instead, so it counts as outside staymux, and plain staymux attaches to the one session.
-    host.started("alpha")
-    terminal = host.terminal(TMUX=f"{SOCK},{host.server_pid()},0", TMUX_PANE="%0")
-    assert terminal.attached() == "alpha", terminal.text()
-    status, shown = terminal.finish()
-    assert status == 0, shown
-    assert "Switch with" not in shown
 
 
 def test_staymux_refuses_to_run_inside_another_tmux(host):

@@ -4,7 +4,7 @@ Issues and pull requests are welcome, and reviewed when time allows.
 
 ## Testing
 
-The tests need bash, tmux, Python 3 with pytest and bubblewrap. bubblewrap needs unprivileged user namespaces, which Ubuntu 24.04 and later restrict through AppArmor. There, allow them for `bwrap` alone with this profile in `/etc/apparmor.d/bwrap`, loaded with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. Any program can then create user namespaces through `bwrap`:
+The tests need bash, tmux, Python 3 with pytest, and bubblewrap. bubblewrap needs unprivileged user namespaces, which Ubuntu 24.04 and later restrict through AppArmor. There, allow them for `bwrap` alone with this profile in `/etc/apparmor.d/bwrap`, loaded with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. Any program can then create user namespaces through `bwrap`:
 
 ```
 abi <abi/4.0>,

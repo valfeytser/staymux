@@ -151,6 +151,13 @@ setup_environment() {
     if tmux -N -V >/dev/null 2>&1; then NO_START=(-N); else NO_START=(-f /dev/null); fi
     fix_term
 
+    # PIDs read from /proc must be the ones that kill and $$ use. In a PID
+    # namespace without a /proc of its own they are not, and a signal meant
+    # for a server could reach another process.
+    [[ /proc/self -ef /proc/$$ ]] ||
+        die "/proc is missing here or belongs to another PID namespace, so staymux cannot tell which process is which." \
+            "Run staymux outside that namespace, or give it its own /proc (for example: unshare --mount-proc)."
+
     # Inside tmux, $TMUX is "socket,pid,index", pid being the server's. It is
     # split from the right, as the socket path may itself hold commas.
     INSIDE=0 OTHER_TMUX='' TMUX_PID=''

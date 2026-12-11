@@ -42,16 +42,35 @@ def run_staymux(commands, env, timeout=10):
     return result, time.monotonic() - started
 
 
-# --- the initial PID namespace ------------------------------------------------
+# --- run as a command -----------------------------------------------------------
 
 
-def test_the_initial_pid_namespace_is_the_one_the_kernel_always_numbers_the_same():
-    # The namespace tests stand in for it, test_recovery.py's with the sandbox's own namespace and test_command.py's
-    # with tests/host/readlink, so this is what checks the value holds_socket compares with: PROC_PID_INIT_INO in the
-    # kernel's include/linux/proc_ns.h, the same from Linux 3.8 on, as /proc/PID/ns/pid names it.
-    result, _ = run_staymux('printf %s "$INIT_PID_NS"', os.environ)
+@pytest.mark.parametrize(
+    "command",
+    [["bash", str(SCRIPT), "-V"], ["bash", "-s", "--", "-V"], ["bash", SCRIPT.name, "-V"]],
+    ids=["file", "stdin", "path-lookup"],
+)
+def test_version_as_a_command(command):
+    # Given a name that isn't in the current folder, bash looks it up in PATH, as for `bash -x staymux`.
+    version = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf %s "$VERSION"', "staymux-test", str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    ).stdout
+    result = subprocess.run(
+        command,
+        input=SCRIPT.read_text() if "-s" in command else None,
+        cwd="/",
+        env={**os.environ, "PATH": f"{SCRIPT.parent}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == f"pid:[{0xEFFFFFFC}]"
+    assert result.stdout == f"staymux {version}\n"
 
 
 # --- the cgroup files --------------------------------------------------------

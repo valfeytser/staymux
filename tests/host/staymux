@@ -10,8 +10,7 @@
 # in STAYMUX_TEST_CGROUP as a fork inherits its cgroup; any other runs in a login session's scope. The file shows
 # that cgroup as $STAYMUX_TEST_HOST/cgroups lays it out, each "{cgroup}" in it standing for the cgroup, as a host
 # with cgroup v1 or in another cgroup namespace would show it; without that file, as cgroup v2 shows it
-# (0::{cgroup}). The cgroup tree that report_leftovers reads is the test's own, so a staymux.slice of the machine
-# running the tests never shows. The rest of staymux runs as it is.
+# (0::{cgroup}). The rest of staymux runs as it is.
 #
 # STAYMUX_TEST_HOST names the test's folder of host state; see tests/test_command.py.
 
@@ -21,15 +20,14 @@
 source "${BASH_SOURCE[0]%/*}/../../staymux" || exit 125
 
 # What follows replaces parts of staymux by name, so a rename there must fail here, not pass by testing less.
-if ! declare -F main pid_cgroup >/dev/null || [[ $(declare -p CGROUP_ROOTS 2>/dev/null) != 'declare -a'* ]]; then
-    echo 'tests/host/staymux: staymux no longer has main, pid_cgroup or CGROUP_ROOTS; update this stand-in' >&2
+if ! declare -F main pid_cgroup >/dev/null; then
+    echo 'tests/host/staymux: staymux no longer has main or pid_cgroup; update this stand-in' >&2
     exit 125
 fi
 
-CGROUP_ROOTS=("$STAYMUX_TEST_HOST/cgroup")
 CGROUP_FILES=$STAYMUX_TEST_HOST/proc.$$   # this run's own, so that no other run rewrites a file while it reads it
-if [[ ${CGROUP_ROOTS[*]} != "$STAYMUX_TEST_HOST/cgroup" || $CGROUP_FILES != "$STAYMUX_TEST_HOST/proc.$$" ]]; then
-    echo 'tests/host/staymux: staymux keeps CGROUP_ROOTS or CGROUP_FILES from being set here; update this stand-in' >&2
+if [[ $CGROUP_FILES != "$STAYMUX_TEST_HOST/proc.$$" ]]; then
+    echo 'tests/host/staymux: staymux keeps CGROUP_FILES from being set here; update this stand-in' >&2
     exit 125
 fi
 

@@ -14,8 +14,7 @@
 #
 # Needs bash 4.4+, tmux 2.7+, systemd 238+ (230+ on cgroup v1 hosts: older
 # releases cannot start a user scope from a login session on cgroup v2 or
-# hybrid hosts), util-linux (flock, setsid) and coreutils (timeout, mktemp,
-# cat, rm, id).
+# hybrid hosts), util-linux (flock) and coreutils (timeout, mktemp, rm, id).
 # Install as /usr/local/bin/staymux.
 
 set -u
@@ -36,18 +35,11 @@ readonly VERSION=1.0.0          # bump on each release; see CONTRIBUTING.md
 readonly SLICE=staymux.slice    # holds the server's scope and any per-pane scopes
 readonly LOCK_TIMEOUT=30        # seconds to wait for another staymux run
 SLICE_STOP_TIMEOUT=30           # seconds to wait for staymux.slice to stop; tests shorten it
-START_TIMEOUT=20                # seconds for a new server's config, below LOCK_TIMEOUT; tests shorten it
 PAUSE_SECONDS=5                 # seconds a warning stays visible before tmux covers it; tests shorten it
-JOBS_TIMEOUT=5                  # seconds for our user manager to list its jobs (see report_leftovers); tests shorten it
 readonly TMUX_TIMEOUT=10        # seconds to wait for a tmux client command
-# Where systemd keeps its cgroup tree: the name=systemd hierarchy on cgroup v1
-# and hybrid hosts, the unified one on cgroup v2 hosts. Tests point it at a
-# tree of their own.
-CGROUP_ROOTS=(/sys/fs/cgroup/systemd /sys/fs/cgroup/unified /sys/fs/cgroup)
 # Where pid_cgroup reads which cgroups a process runs in, as the kernel shows
 # them in /proc/PID/cgroup. Tests point it at files of their own.
 CGROUP_FILES=/proc
-LOCKED=0                        # 1 while this run holds the lock (see lock)
 WARNED=0                        # 1 once warn has printed, not note (see pause_after_warnings)
 
 # shellcheck disable=SC2016  # the help shows $XDG_RUNTIME_DIR literally
@@ -92,12 +84,12 @@ usage_error() { warn "$1" 'Run "staymux -h" for usage.'; exit 2; }
 
 check_requirements() {
     local cmd missing=()
-    for cmd in tmux systemctl systemd-run loginctl flock setsid timeout mktemp; do
+    for cmd in tmux systemctl systemd-run loginctl flock timeout mktemp; do
         command -v "$cmd" >/dev/null || missing+=("$cmd")
     done
     ((${#missing[@]} == 0)) ||
         die "missing command(s): ${missing[*]}." \
-            "staymux needs tmux, systemd (systemctl, systemd-run, loginctl), util-linux (flock, setsid) and coreutils (timeout, mktemp)." \
+            "staymux needs tmux, systemd (systemctl, systemd-run, loginctl), util-linux (flock) and coreutils (timeout, mktemp)." \
             "Install the missing package, or ask an administrator to."
     [[ -d /run/systemd/system ]] ||
         die "this host is not running systemd, which staymux needs to keep tmux alive after logout." \
@@ -140,7 +132,6 @@ setup_environment() {
     fi
     SOCK=$dir/staymux.sock      # private: only we can enter $dir
     LOCK=$dir/staymux.lock
-    STARTING=$dir/staymux.starting      # a server still starting (see wait_for_start)
 
     # tmux starts a server on demand for commands such as new-session and
     # attach-session. A server started that way would sit in this login's
@@ -211,17 +202,6 @@ prepare_systemd() {
         "If it is not running, ask an administrator to run: sudo systemctl start user@$EUID.service"
 }
 
-# Set QUEUED_JOBS to the jobs our user manager has queued, one "ID UNIT TYPE
-# STATE" line each: for units matching the patterns given after $1, or for
-# all units if none is given. Unit names come in full and without colour,
-# whatever COLUMNS or SYSTEMD_COLORS ask for. Fails if the manager cannot be
-# reached or does not answer within $1 seconds.
-list_jobs() {
-    local seconds=$1
-    shift
-    QUEUED_JOBS=$(SYSTEMD_COLORS=0 timeout "$seconds" systemctl --user list-jobs --no-legend --full "$@" 2>/dev/null)
-}
-
 # "staymux -k all" inside a session queues a stop of staymux.slice and exits,
 # letting go of the lock, and the slice takes until its stop timeout (90 s by
 # default) if a pane ignores SIGTERM and SIGHUP. Until it has stopped, systemd
@@ -232,10 +212,10 @@ list_jobs() {
 # wait. If the first one fails there is no telling, and the run goes on as it
 # would have without this check.
 wait_for_slice_stop() {
-    local left seen=0 end=$((SECONDS + SLICE_STOP_TIMEOUT + 1))
+    local jobs left seen=0 end=$((SECONDS + SLICE_STOP_TIMEOUT + 1))
     while left=$((end - SECONDS)); ((left > 0)); do
-        if list_jobs "$left" "$SLICE"; then
-            [[ -n $QUEUED_JOBS ]] || return 0
+        if jobs=$(timeout "$left" systemctl --user list-jobs --no-legend --full "$SLICE" 2>/dev/null); then
+            [[ -n $jobs ]] || return 0
             ((seen)) || note "waiting for $SLICE to finish stopping."
             seen=1
         elif ((!seen)); then
@@ -273,95 +253,6 @@ server_in_slice() {
     pid_cgroup "${SERVER_PID:-0}"
     SERVER_CGROUP=$PID_CGROUP
     [[ $SERVER_CGROUP == */user@"$EUID".service/"$SLICE"/* ]]
-}
-
-# Set SLICE_PIDS to the processes in staymux.slice other than this one, indexed
-# by PID, each with the unit it runs in (the slice itself for one directly in
-# it). They come from the cgroup.procs files of the slice and every cgroup
-# below it, which costs the same however busy the host is.
-slice_pids() {
-    local root dir cur sub unit pid queue=()
-    SLICE_PIDS=()
-    for root in "${CGROUP_ROOTS[@]}"; do
-        dir=$root/user.slice/user-$EUID.slice/user@$EUID.service/$SLICE
-        [[ -d $dir ]] || continue
-        queue=("$dir")
-        while ((${#queue[@]})); do
-            cur=${queue[-1]}
-            unset 'queue[-1]'
-            for sub in "$cur"/*/; do
-                [[ ! -d $sub ]] || queue+=("${sub%/}")
-            done
-            unit=$SLICE
-            if [[ $cur != "$dir" ]]; then
-                unit=${cur#"$dir"/}
-                unit=${unit%%/*}
-            fi
-            while read -r pid; do
-                [[ $pid == "$$" ]] || SLICE_PIDS[pid]=$unit
-            done 2>/dev/null <"$cur/cgroup.procs"
-        done
-        return 0
-    done
-}
-
-# True if process $1 still runs: kill -0 also succeeds on a zombie.
-running() {
-    local key value
-    while read -r key value; do
-        if [[ $key == State: ]]; then [[ $value != Z* ]]; return; fi
-    done 2>/dev/null <"/proc/$1/status"
-    return 1
-}
-
-# Set START_TIME to when process $1 started (clock ticks since boot, field 22
-# of /proc/PID/stat, counted after the command name, which can hold spaces).
-proc_start() {
-    local line fields=()
-    START_TIME=''
-    read -r line 2>/dev/null <"/proc/$1/stat" || return 1
-    read -ra fields <<<"${line##*) }"
-    START_TIME=${fields[19]:-}
-    all_digits "$START_TIME"
-}
-
-# Processes left in staymux.slice by an earlier server (programs that outlived
-# its crash, or a tmux server bound elsewhere) keep running beside a new one,
-# until "staymux -k all". They may be wanted, started with nohup for example,
-# so say where they are rather than stop them. Only with the lock: otherwise
-# the scope of a server that another run is starting would be listed. While
-# a stop is queued for the slice (see wait_for_slice_stop) or for a unit in
-# it (as the advice below has the user run), the processes it covers are
-# being ended, not left. The processes are read again once the jobs are
-# known, so that a stop finishing in between leaves none to count. A manager
-# that does not answer within JOBS_TIMEOUT counts as having none queued.
-report_leftovers() {
-    local pid unit id type rest left=0 ending=0 units=()
-    local -A seen=() stopping=()
-    ((LOCKED)) || return 0
-    slice_pids
-    ((${#SLICE_PIDS[@]})) || return 0
-    if list_jobs "$JOBS_TIMEOUT"; then
-        while read -r id unit type rest; do
-            [[ $type != stop ]] || stopping[$unit]=1
-        done <<<"$QUEUED_JOBS"
-        slice_pids
-    fi
-    for pid in "${!SLICE_PIDS[@]}"; do
-        unit=${SLICE_PIDS[pid]}
-        if [[ -n ${stopping[$SLICE]:-} || -n ${stopping[$unit]:-} ]]; then
-            ((++ending))
-            continue
-        fi
-        ((++left))
-        [[ -n ${seen[$unit]:-} ]] || units+=("$unit")
-        seen[$unit]=1
-    done
-    ((!ending)) || note "$ending process(es) in $SLICE are still being stopped."
-    ((left)) || return 0
-    warn "$left process(es) left by an earlier staymux server still run in $SLICE." \
-        "See them with: systemctl --user status ${units[*]}" \
-        "Stop them with: systemctl --user stop ${units[*]}"
 }
 
 require_server_in_slice() {
@@ -558,101 +449,36 @@ default_name() {
     printf '%s\n' "$name"
 }
 
-# The advice when a new server is still starting after START_TIMEOUT. The time
-# also covers systemd setting up the scope, which is seldom slow, so the config
-# comes first.
-die_starting() {
-    die "$1" \
-        "Most often its config waits on something: look in ~/.tmux.conf, /etc/tmux.conf or, on tmux 3.2 and later, ~/.config/tmux/tmux.conf for a command that waits, such as run-shell, or a plugin manager that downloads." \
-        "Otherwise check: systemctl --user status $SLICE; journalctl --user -n 20" \
-        "Once it has started, run staymux again. If it is stuck, stop it with: staymux -k all"
-}
-
-# Whether process $1, which started at $2 (clock ticks since boot), still runs.
-still_running() { running "$1" && proc_start "$1" && [[ $START_TIME == "$2" ]]; }
-
-# A run that stopped waiting for the server it started leaves that server's
-# first client running, recorded in $STARTING (see start_server). tmux lets
-# later clients in before the config has loaded, and a session created then
-# misses what the config sets later (default-command, say), so wait for that
-# client, as long as start_server does, before opening a session. The caller
-# holds the lock.
-wait_for_start() {
-    local pid start deadline=$((SECONDS + START_TIMEOUT + 1))
-    read -r pid start 2>/dev/null <"$STARTING" || return 0
-    if still_running "$pid" "$start"; then
-        note "waiting up to ${START_TIMEOUT}s for the tmux server that an earlier staymux run started to finish starting."
-        while still_running "$pid" "$start"; do
-            ((SECONDS < deadline)) ||
-                die_starting "the tmux server that an earlier staymux run started is still starting, so staymux did not open a session on it."
-            read -rt 0.2 <> <(:)    # sleep 0.2 s using bash alone
-        done
-    fi
-    rm -f -- "$STARTING"
-}
-
 # Start a tmux server, with $1 as its first session, in a new transient scope
 # in staymux.slice. systemd-run moves itself into the scope and runs the tmux
 # client there; the client forks the server, which inherits the scope and
 # keeps it alive after the client exits. With a systemd-enabled tmux, panes
 # get their own tmux-spawn-*.scope units, placed in the server's slice.
 start_server() {
-    local scope errors client deadline rc=0
+    local scope client
     prepare_systemd
-    report_leftovers
     # Scope names are unique, so a scope from a crashed server that still holds
     # stray processes never blocks a start. Failed ones would stay listed in
     # "failed" state, so clear those.
     systemctl --user reset-failed 'staymux-*.scope' >/dev/null 2>&1
     printf -v scope 'staymux-%(%Y%m%d-%H%M%S)T-%d.scope' -1 "$$"
-    # Named like tmx_capture's files, which removes one left by a killed run.
-    errors=$(mktemp "$XDG_RUNTIME_DIR/staymux.$$.XXXXXX") ||
-        die "cannot create a temporary file in $XDG_RUNTIME_DIR (see the error above)." \
-            "Check the free space there: df -h $XDG_RUNTIME_DIR"
-    # SendSIGHUP: interactive shells ignore SIGTERM, so stopping the scope
-    # also sends SIGHUP. No -N here: this is where the server should start,
-    # with the user's own ~/.tmux.conf. tmux keeps this client waiting until
-    # that has loaded, so a run-shell in it that waits (a plugin manager that
-    # clones from the internet, on a host without access) would hold this run,
-    # and the lock, as long. So after START_TIMEOUT this run stops waiting,
-    # and with it lets go of the lock; START_TIMEOUT is below LOCK_TIMEOUT, so
-    # that a run queued behind this one usually gets this run's reason rather
-    # than a lock timeout. Nothing may end the client, though: tmux runs its
-    # new-session only once the config has loaded, and with tmux 3.2 and later
-    # the next client to connect before then would load the config again. So
-    # it runs in the background, in a session of its own (away from this
-    # terminal's hangup and Ctrl-C), and records itself in $STARTING for later
-    # runs to wait for; without that record it doesn't start. Its output goes
-    # to a file that is shown only if it ends in time. ">|" because mktemp has created that file, and a noclobber
-    # inherited through an exported SHELLOPTS would refuse ">".
-    {
-        if ! { proc_start "$BASHPID" && printf '%s %s\n' "$BASHPID" "$START_TIME" >|"$STARTING"; }; then
-            printf 'staymux: cannot record the start of the new tmux server in %s.\n' "$STARTING"
-            exit 1
-        fi
-        exec setsid -w systemd-run --user --scope --quiet --unit="$scope" --slice="$SLICE" \
-            --description="staymux tmux server" --property=SendSIGHUP=yes \
-            tmux -S "$SOCK" new-session -d -s "$1"
-    } 9>&- >|"$errors" 2>&1 &
+    # Interactive shells need SIGHUP on stop. The first tmux client can
+    # ignore Ctrl-C while loading ~/.tmux.conf, so use Bash's interruptible
+    # wait and hang up that client on Ctrl-C.
+    systemd-run --user --scope --quiet --unit="$scope" --slice="$SLICE" \
+        --description="staymux tmux server" --property=SendSIGHUP=yes \
+        tmux -S "$SOCK" new-session -d -s "$1" 9>&- >&2 &
     client=$!
-    # kill -0, not running: the client is still execing, and running can
-    # miss a process that execs while it is being read. bash reaps the client
-    # as soon as it exits, so kill -0 then fails.
-    deadline=$((SECONDS + START_TIMEOUT + 1))     # SECONDS counts whole seconds
-    while kill -0 "$client" 2>/dev/null && ((SECONDS < deadline)); do
-        read -rt 0.2 <> <(:)    # sleep 0.2 s using bash alone
-    done
-    if kill -0 "$client" 2>/dev/null; then
-        rm -f -- "$errors"
-        die_starting "the new tmux server did not finish starting within ${START_TIMEOUT}s, so staymux stopped waiting; it goes on starting in the background."
-    fi
-    wait "$client" || rc=$?
-    rm -f -- "$STARTING"
-    cat -- "$errors" >&2
-    rm -f -- "$errors"
-    ((rc == 0)) ||
+    trap '
+        kill -HUP "$client" 2>/dev/null
+        note "startup interrupted. tmux may still be loading your configuration." \
+             "Wait before retrying to avoid loading it twice. To stop the server and all sessions, run: staymux -k all"
+        exit 130
+    ' INT
+    wait "$client" ||
         die "could not start the tmux server (see the error above)." \
             "Check: systemctl --user status $SLICE; journalctl --user -n 20"
+    trap - INT
 }
 
 # Make sure session $1 exists on a server in staymux.slice, and set SESSION_ID
@@ -721,21 +547,19 @@ fix_term() {
 
 # Serialize staymux runs, so two terminals starting at the same moment cannot
 # start two servers and "-k all" cannot race a start. The lock is fd 9 and is
-# released by unlock or when this process exits; LOCKED says whether we hold it.
+# released by unlock or when this process exits.
 open_lock() {
     ( umask 077 && : >>"$LOCK" ) 2>/dev/null   # private file; our own umask, which the server inherits, stays as it is
     exec 9>>"$LOCK"
 }
 lock() {
-    ((!LOCKED)) || return 0
     open_lock ||
         die "cannot open the lock file $LOCK." "Check that $XDG_RUNTIME_DIR exists and belongs to you."
     flock -w "$LOCK_TIMEOUT" 9 ||
         die "another staymux run has held $LOCK for ${LOCK_TIMEOUT}s." \
             "See which process holds it with: lslocks" "Let it finish or end it, then run staymux again."
-    LOCKED=1
 }
-unlock() { exec 9>&-; LOCKED=0; }
+unlock() { exec 9>&-; }
 
 # --- actions -----------------------------------------------------------------
 
@@ -811,7 +635,6 @@ cmd_open() {
     wait_for_slice_stop
     lock
     wait_for_slice_stop     # a stop queued since by -k all inside a session
-    wait_for_start
     load_sessions
 
     if ((!have_name)); then

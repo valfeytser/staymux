@@ -366,6 +366,14 @@ def test_staymux_in_a_pane_lists_the_sessions_marking_its_own_and_switches_to_an
     assert "[detached (from session beta)]" in shown
 
 
+def test_staymux_refuses_a_tmux_socket_differing_only_in_case(host):
+    other = RUN / "Staymux.sock"
+    terminal = host.terminal(TMUX=f"{other},4242,0", TMUX_PANE="%3", BASHOPTS="nocasematch")
+    assert terminal.attached() is None
+    status, shown = terminal.finish()
+    assert status == 1 and str(other) in shown
+
+
 def test_staymux_refuses_to_run_inside_another_tmux(host):
     result = host.run(TMUX="/tmp/tmux-1000/default,4242,0", TMUX_PANE="%3")
     assert (result.returncode, result.stdout) == (1, "")
@@ -689,6 +697,13 @@ def test_staymux_l_in_a_pane_marks_its_session(host):
 
 
 # --- staymux -k ------------------------------------------------------------------------------------------------------
+
+
+def test_uppercase_k_cannot_kill_sessions(host):
+    host.started("alpha")
+    result = host.run("-K", "all", BASHOPTS="nocasematch")
+    assert result.returncode == 2, result.stdout
+    assert host.sessions() == ["alpha"]
 
 
 def test_staymux_k_kills_one_session_and_leaves_the_others(host):

@@ -14,22 +14,10 @@
 #
 # Needs bash 4.4+, tmux 2.7+, systemd 238+ (230+ on cgroup v1 hosts: older
 # releases cannot start a user scope from a login session on cgroup v2 or
-# hybrid hosts), util-linux (flock) and coreutils (timeout, mktemp, rm, id).
+# hybrid hosts), util-linux (flock) and coreutils (timeout, mktemp, rm, id, sleep).
 # Install as /usr/local/bin/staymux.
 
 set -u
-# Shell options can come in through an exported SHELLOPTS or BASHOPTS, or from
-# BASH_ENV. errexit would end the run at the first test that fails, noglob and
-# failglob would break the globs below (one that matches nothing must stay as
-# it is; the code checks for that), posix mode turns off process substitution
-# in bash before 5.1, keyword would turn "local a=1" into an environment
-# assignment, allexport would put our variables into every pane's
-# environment, nocasematch and nocaseglob would let session and file names
-# match regardless of case ("staymux -k work" could kill WORK), and
-# expand_aliases would let aliases from BASH_ENV change the commands below.
-# noclobber and xtrace are dealt with where they matter.
-set +o errexit +o noglob +o posix +o keyword +o allexport
-shopt -u failglob nocasematch nocaseglob expand_aliases
 
 readonly VERSION=1.0.0          # bump on each release; see CONTRIBUTING.md
 readonly SLICE=staymux.slice    # holds the server's scope and any per-pane scopes
@@ -155,7 +143,7 @@ setup_environment() {
     if [[ -n ${TMUX:-} ]]; then
         local sock=${TMUX%,*}
         TMUX_PID=${sock##*,} sock=${sock%,*}
-        if [[ $sock == "$SOCK" || $sock -ef $SOCK ]]; then INSIDE=1; else OTHER_TMUX=$sock; fi
+        if [ "$sock" = "$SOCK" ] || [[ $sock -ef $SOCK ]]; then INSIDE=1; else OTHER_TMUX=$sock; fi
     fi
 }
 
@@ -195,7 +183,7 @@ prepare_systemd() {
     local i
     for ((i = 0; i < 50; i++)); do
         systemctl --user show --property=Version >/dev/null 2>&1 && return 0
-        read -rt 0.2 <> <(:)    # sleep 0.2 s using bash alone
+        sleep 0.2
     done
     die "cannot reach your systemd user manager (user@$EUID.service) through $XDG_RUNTIME_DIR." \
         "Check it with: systemctl status user@$EUID.service" \
@@ -221,7 +209,7 @@ wait_for_slice_stop() {
         elif ((!seen)); then
             return 0
         fi
-        read -rt 0.2 <> <(:)    # sleep 0.2 s using bash alone
+        sleep 0.2
     done
     die "$SLICE is still stopping after ${SLICE_STOP_TIMEOUT}s." \
         "See what it waits for with: systemctl --user list-jobs; systemctl --user status $SLICE" \
@@ -285,25 +273,14 @@ tmx() { timeout --foreground "$TMUX_TIMEOUT" tmux -u -S "$SOCK" "${NO_START[@]}"
 # TMX_OUT, and return its status. The output goes to a file, not a pipe as
 # with $(...): tmux hands the client's stdout to the server, so a hung server
 # would hold a pipe open and block staymux even after the client has been
-# timed out. The file is unlinked at once; one left by a run killed before
-# that is removed by the next run.
+# timed out. Unlink the file once both descriptors are open.
 tmx_capture() {
-    local file pid wfd='' rfd='' rc=0
+    local file wfd='' rfd='' rc=0
     TMX_OUT='' TMX_LOCAL=0      # TMX_LOCAL: the failure is staymux's own, not tmux's
-    # The file name carries our PID. A run killed between mktemp and rm below
-    # leaves its file behind; remove those of runs that have ended.
-    for file in "$XDG_RUNTIME_DIR"/staymux.*.??????; do
-        pid=${file#"$XDG_RUNTIME_DIR"/staymux.}
-        pid=${pid%.*}
-        [[ -f $file && -n $pid && $pid != *[!0123456789]* && ! -e /proc/$pid ]] || continue
-        rm -f -- "$file"
-    done
-    if ! file=$(mktemp "$XDG_RUNTIME_DIR/staymux.$$.XXXXXX" 2>/dev/null); then
+    if ! file=$(mktemp "$XDG_RUNTIME_DIR/staymux.XXXXXX" 2>/dev/null); then
         TMX_OUT="cannot create a temporary file in $XDG_RUNTIME_DIR" TMX_LOCAL=1
         return 1
     fi
-    # ">|" because mktemp has created the file, and a noclobber inherited
-    # through an exported SHELLOPTS would refuse ">".
     # shellcheck disable=SC2094  # one descriptor writes, a separate one reads from the start
     if ! { exec {wfd}>|"$file" {rfd}<"$file"; } 2>/dev/null; then
         rm -f -- "$file"
@@ -312,15 +289,7 @@ tmx_capture() {
         return 1
     fi
     rm -f -- "$file"
-    # xtrace (inherited, or bash -x for debugging) would write the trace of the
-    # commands in tmx into the output; trace around it instead.
-    if [[ $- == *x* ]]; then
-        set +x
-        tmx "$@" >&"$wfd" 2>&1 || rc=$?
-        set -x
-    else
-        tmx "$@" >&"$wfd" 2>&1 || rc=$?
-    fi
+    tmx "$@" >&"$wfd" 2>&1 || rc=$?
     IFS= read -r -d '' TMX_OUT <&"$rfd"
     exec {wfd}>&- {rfd}<&-
     TMX_OUT=${TMX_OUT%$'\n'}
@@ -338,26 +307,15 @@ tmx_capture() {
 # stop the slice, cmd_kill only reports it, and main ends the run itself
 # unless the action is -k all.
 load_sessions() {
-    local rc line marker mark pid id windows clients created rest
+    local rc line pid id windows clients created
     S_ID=() S_NAME=() S_WINDOWS=() S_CLIENTS=() S_CREATED=()
     SERVER_UP=0 SERVER_PID='' LOAD_ERROR='' LOAD_RC=0 LOAD_LOCAL=0
     # No runtime directory: no user manager, so no server either.
     [[ -d $XDG_RUNTIME_DIR ]] || return 1
-    # One line per session, its fields separated by ":". The name goes last,
-    # so it comes through verbatim, with any ":", tabs or spaces in it. It can
-    # even hold a newline (older tmux allows one, and newer tmux keeps one in
-    # the names it makes from a session group's name, GROUP-N); the rest of
-    # the name then follows on the next lines. So that no part of a name can
-    # pass for a session's line, each such line starts with a marker made
-    # afresh for this call. An error is classified from this same call; tmux
-    # sets only LC_CTYPE and LC_TIME, so the system error text in it is never
-    # translated. A server that exits while answering gives "server exited",
-    # "server exited unexpectedly" or, on older tmux, "lost server".
-    marker=''
-    read -r marker 2>/dev/null </proc/sys/kernel/random/uuid
-    [[ -n $marker ]] || printf -v marker '%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
+    # One line per session. Keep the name last so it can contain colons,
+    # spaces and tabs. Numeric fields are checked before use.
     rc=0
-    tmx_capture list-sessions -F "$marker:#{pid}:#{session_id}:#{session_windows}:#{session_attached}:#{session_created}:#{session_name}" || rc=$?
+    tmx_capture list-sessions -F '#{pid}:#{session_id}:#{session_windows}:#{session_attached}:#{session_created}:#{session_name}' || rc=$?
     if ((rc != 0)); then
         case $TMX_OUT in
             # No socket, a stale one, or a server that is just exiting.
@@ -375,15 +333,11 @@ load_sessions() {
     fi
     SERVER_UP=1
     while IFS= read -r line; do
-        IFS=: read -r mark pid id windows clients created rest <<<"$line"
-        if [[ $mark == "$marker" && $id == '$'?* ]] &&
-            all_digits "$pid" "${id#'$'}" "$windows" "$clients" "$created"; then
+        IFS=: read -r pid id windows clients created _ <<<"$line"
+        if [[ $id == '$'?* ]] && all_digits "$pid" "${id#'$'}" "$windows" "$clients" "$created"; then
             SERVER_PID=$pid
-            # The name is the rest of the line as it is; read would drop a
-            # trailing ":" from it.
-            S_ID+=("$id") S_NAME+=("${line#*:*:*:*:*:*:}") S_WINDOWS+=("$windows") S_CLIENTS+=("$clients") S_CREATED+=("$created")
-        elif ((${#S_ID[@]})); then
-            S_NAME[-1]+=$'\n'$line
+            # Take the name from the original line because read drops a trailing colon.
+            S_ID+=("$id") S_NAME+=("${line#*:*:*:*:*:}") S_WINDOWS+=("$windows") S_CLIENTS+=("$clients") S_CREATED+=("$created")
         fi
     done <<<"$TMX_OUT"
     # A server kept alive without sessions (exit-empty off) lists nothing.
@@ -421,7 +375,7 @@ all_digits() {
 session_id() {
     local i
     for i in "${!S_NAME[@]}"; do
-        if [[ ${S_NAME[i]} == "$1" ]]; then
+        if [ "${S_NAME[i]}" = "$1" ]; then
             printf '%s\n' "${S_ID[i]}"
             return 0
         fi
@@ -435,7 +389,7 @@ session_id() {
 # such as [A-Z] also match letters, digits and symbols beyond U+00FF.
 valid_name() {
     local chars=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_
-    [[ $1 == ["$chars"]* && $1 != *[!"$chars"-]* && ${#1} -le 64 && $1 != all ]]
+    [[ $1 == ["$chars"]* && $1 != *[!"$chars"-]* && ${#1} -le 64 ]] && [ "$1" != all ]
 }
 
 check_new_name() {
@@ -789,17 +743,25 @@ kill_all() {
 main() {
     local action=open name='' actions=0 args=()
     while (($#)); do
-        case $1 in
-            -h | --help) action=help ;;
-            -V | --version) action=version ;;
-            -l) action=list ;;
-            -k) (($# >= 2)) || usage_error '-k needs a session name or "all".'
-                action=kill name=$2
-                shift ;;
-            --) shift; args+=("$@"); break ;;
-            -?*) usage_error "unknown option: $1" ;;
-            *) args+=("$1"); shift; continue ;;
-        esac
+        # Literal comparisons keep -K distinct from -k even with nocasematch.
+        if [ "$1" = -k ]; then
+            (($# >= 2)) || usage_error '-k needs a session name or "all".'
+            action=kill name=$2
+            [ "$name" != all ] || action=kill_all
+            shift
+        elif [ "$1" = -l ]; then
+            action=list
+        elif [ "$1" = -h ] || [ "$1" = --help ]; then
+            action=help
+        elif [ "$1" = -V ] || [ "$1" = --version ]; then
+            action=version
+        elif [ "$1" = -- ]; then
+            shift; args+=("$@"); break
+        elif [[ $1 == -?* ]]; then
+            usage_error "unknown option: $1"
+        else
+            args+=("$1"); shift; continue
+        fi
         ((++actions))
         shift
     done
@@ -842,13 +804,14 @@ main() {
         fi
         # The action would only find the same error, after waiting again;
         # -k all inside staymux needs no query.
-        ((status != 2)) || [[ $action == kill && $name == all ]] || die_load_error
+        ((status != 2)) || [[ $action == kill_all ]] || die_load_error
     fi
 
     case $action in
         open) cmd_open "$name" "${#args[@]}" ;;
         list) cmd_list ;;
-        kill) if [[ $name == all ]]; then kill_all; else cmd_kill "$name"; fi ;;
+        kill) cmd_kill "$name" ;;
+        kill_all) kill_all ;;
     esac
 }
 

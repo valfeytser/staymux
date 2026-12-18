@@ -34,7 +34,7 @@ ME = _ID.stdout.strip() if _ID.returncode == 0 else ""  # without a passwd entry
 RUN = Path(f"/run/user/{UID}")  # where staymux always looks; the sandbox's /run is its own
 SOCK = RUN / "staymux.sock"
 XDG_FOLDERS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
-# Longer than staymux waits for the lock or a server's start, so that its own message shows when either stalls.
+# Longer than staymux waits for the lock, so its own message shows when the lock is busy.
 STAYMUX_WAITS = 35
 POLL = 0.05  # how often to ask tmux, each time a client of its own
 HOSTNAME = "testhost"  # bash keeps the one it is given, so no message names the machine running the tests
@@ -182,7 +182,7 @@ class Host:
 
     def __init__(self, tmp_path):
         self.state = tmp_path / "host"
-        (self.state / "cgroup").mkdir(parents=True)
+        self.state.mkdir()
         (self.state / "linger").write_text(f"{UID}\n")
         self.home = tmp_path / "home"
         self.home.mkdir()
@@ -393,6 +393,22 @@ def test_staymux_starts_its_server_in_a_scope_of_staymux_slice(host):
     assert terminal.finish()[0] == 0
 
 
+def test_ctrl_c_interrupts_startup_and_explains_how_to_stop_a_stuck_server(host):
+    (host.home / ".tmux.conf").write_text(
+        """run-shell 'touch "$HOME/loading"; until test -e "$HOME/resume"; do sleep 0.1; done'\n"""
+    )
+    terminal = host.terminal("alpha")
+    try:
+        assert wait_until((host.home / "loading").exists, 5), terminal.text()
+        os.write(terminal.fd, b"\x03")
+        assert wait_until(terminal._ended, 5), terminal.text()
+    finally:
+        (host.home / "resume").touch()
+    status, shown = terminal.finish()
+    assert status == 130, shown
+    assert "staymux -k all" in shown, shown
+
+
 def test_staymux_name_creates_that_session_beside_the_others_and_attaches_to_it(host):
     host.started("alpha")
     server = host.server_pid()
@@ -530,7 +546,7 @@ def in_a_cgroup_namespace():
 def test_staymux_as_it_is_refuses_a_server_whose_cgroup_it_cannot_see(host):
     # The plain file, without tests/host/staymux standing in for the kernel: in a cgroup namespace such as this
     # sandbox's, no process shows which unit it runs in, so staymux cannot check that its server outlives logout.
-    # The server runs already, so the file never starts one, nor reads the host's own cgroup tree for leftovers.
+    # The server runs already, so the file never starts one.
     host.started("alpha")
     terminal = host.terminal("beta", command=(BASH, str(SCRIPT)))
     assert terminal.attached() is None

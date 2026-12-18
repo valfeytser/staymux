@@ -16,7 +16,7 @@ This guards against accidents, not hostile code: a test can still read your file
 see outside the hidden folders still connects.
 """
 
-import os
+import secrets
 import site
 import subprocess
 import sys
@@ -39,15 +39,16 @@ def inside_tmp(path):
     return TMP in Path(path).parents
 
 
-def sandboxed(command, scratch):
+def sandboxed(command):
     """Wrap command so it sees every file read-only, except its empty, private scratch folder and /tmp."""
+    # Create scratch only in the private /tmp. Avoid names the checkout or Python might already use there.
+    scratch = TMP / f"staymux-tests-{secrets.token_hex(8)}"
     home = f"{scratch}/home"
     unset = [arg for name in UNSET for arg in ("--unsetenv", name)]
-    # The private /tmp hides the real one. Show what the command must reach there again, read-only: the checkout,
-    # the caller's temp folder, and the Python that runs pytest with everything it imports from. A path that doesn't
-    # exist, such as a user base nobody has made, is left out.
+    # Show the checkout, Python and its imports under /tmp again, read-only. The caller's temp folder may
+    # also hold a symlink to Python or a probe passed after --. Skip paths that don't exist yet.
     python = [sys.prefix, sys.base_prefix, site.getuserbase(), *filter(None, sys.path)]
-    needed = [ROOT, Path(scratch).parent, *map(Path, python)]
+    needed = [ROOT, Path(tempfile.gettempdir()), *map(Path, python)]
     shown = sorted({str(path) for path in needed if inside_tmp(path)})
     keep = [arg for path in shown for arg in ("--ro-bind-try", path, path)]
     return [
@@ -61,7 +62,6 @@ def sandboxed(command, scratch):
         "--tmpfs", "/run",
         "--tmpfs", "/tmp",
         *keep,
-        "--tmpfs", str(scratch),
         "--dir", home,
         "--setenv", "HOME", home,
         "--setenv", "TMPDIR", str(scratch),
@@ -78,25 +78,20 @@ def sandboxed(command, scratch):
 
 def run_sandboxed(command, relay=True):
     """Run command in a fresh sandbox and return its exit status and, unless relayed, its output."""
-    # The scratch folder is only a mount point for the sandbox's own tmpfs, so it stays empty out here.
-    scratch = tempfile.mkdtemp(prefix="staymux-tests-")
-    try:
-        process = subprocess.Popen(
-            sandboxed(command, scratch), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        )
-        kept, lost = [], False
-        for chunk in iter(lambda: process.stdout.read1(65536), b""):
-            if not relay:
-                kept.append(chunk)
-            elif not lost:
-                try:
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-                except (OSError, ValueError):
-                    lost = True  # read on, so the tests never block on a full pipe
-        status = process.wait()
-    finally:
-        os.rmdir(scratch)
+    process = subprocess.Popen(
+        sandboxed(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    kept, lost = [], False
+    for chunk in iter(lambda: process.stdout.read1(65536), b""):
+        if not relay:
+            kept.append(chunk)
+        elif not lost:
+            try:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            except (OSError, ValueError):
+                lost = True  # read on, so the tests never block on a full pipe
+    status = process.wait()
     if lost and status == 0:
         status = 1  # the output was lost, so the run can't count as a pass
     return status, b"".join(kept).decode(errors="replace")

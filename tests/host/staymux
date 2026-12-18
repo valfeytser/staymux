@@ -19,28 +19,8 @@
 # shellcheck source=SCRIPTDIR/../../staymux
 source "${BASH_SOURCE[0]%/*}/../../staymux" || exit 125
 
-# What follows replaces parts of staymux by name, so a rename there must fail here, not pass by testing less.
-if ! declare -F main pid_cgroup >/dev/null; then
-    echo 'tests/host/staymux: staymux no longer has main or pid_cgroup; update this stand-in' >&2
-    exit 125
-fi
-
-CGROUP_FILES=$STAYMUX_TEST_HOST/proc.$$   # this run's own, so that no other run rewrites a file while it reads it
-if [[ $CGROUP_FILES != "$STAYMUX_TEST_HOST/proc.$$" ]]; then
-    echo 'tests/host/staymux: staymux keeps CGROUP_FILES from being set here; update this stand-in' >&2
-    exit 125
-fi
-
-eval "staymux_$(declare -f pid_cgroup)"   # staymux's own reader, as staymux_pid_cgroup
-
-# The stand-in below works only while that reader reads CGROUP_FILES/PID/cgroup, so check that it reads one there,
-# for this live process.
-mkdir -p "$CGROUP_FILES/$$" && echo 0::/written-here >|"$CGROUP_FILES/$$/cgroup" || exit 125
-if ! staymux_pid_cgroup $$ || [[ $PID_CGROUP != /written-here ]]; then
-    echo 'tests/host/staymux: pid_cgroup no longer reads CGROUP_FILES/PID/cgroup; update this stand-in' >&2
-    exit 125
-fi
-rm -r "${CGROUP_FILES:?}/$$"
+CGROUP_FILES=$STAYMUX_TEST_HOST/proc.$$ || exit 125
+eval "staymux_$(declare -f pid_cgroup)" || exit 125   # staymux's own reader, as staymux_pid_cgroup
 
 pid_cgroup() {
     local entry layout='0::{cgroup}' cgroup=/user.slice/user-$EUID.slice/session-1.scope

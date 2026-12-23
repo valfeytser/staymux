@@ -1,8 +1,10 @@
 #!/bin/bash
 # Stands in for systemd-run --user --scope: runs the command in place of a scope, or fails as systemd would refuse it
-# if $STAYMUX_TEST_HOST/run-fails exists. Every call is logged in calls.
+# if $STAYMUX_TEST_HOST/run-fails exists, or while the manager is still starting (see systemctl). Every call is logged
+# in calls.
 host=${STAYMUX_TEST_HOST:?}
 { printf systemd-run; printf ' %q' "$@"; echo; } >>"$host/calls"
 while [[ $1 == -* ]]; do shift; done
+[[ ! -e $host/starting ]] || { echo 'Failed to connect to bus: No such file or directory' >&2; exit 1; }
 [[ ! -e $host/run-fails ]] || { echo 'Failed to start transient scope unit: Access denied' >&2; exit 1; }
 exec "$@"

@@ -14,7 +14,10 @@ set -u
 readonly VERSION=1.0.0          # bump on each release; see CONTRIBUTING.md
 readonly SLICE=staymux.slice
 SELF=$(realpath -s -- "$0")
-readonly SELF PANE_COMMAND="exec bash '$SELF' --pane-shell"
+# What tmux runs in each new pane, or a plain shell if this file has gone by then.
+# shellcheck disable=SC2016  # $SHELL is for the pane
+printf -v PANE_COMMAND 'test -f %q && exec bash %q --pane-shell; exec "$SHELL" -l' "$SELF" "$SELF"
+readonly SELF PANE_COMMAND
 
 usage() {
     cat <<'EOF'
@@ -35,7 +38,8 @@ output stay, and "staymux NAME" starts a fresh shell below them.
 
 Exit status: 0 success, 1 error, 2 invalid usage.
 
-Direct tmux access:  tmux -S "$XDG_RUNTIME_DIR/staymux.sock" ...
+Direct tmux access, while the staymux server runs (-N needs tmux 3.2+):
+                     tmux -N -S "$XDG_RUNTIME_DIR/staymux.sock" ...
 Processes and units: systemctl --user status staymux.slice
 EOF
 }
@@ -52,9 +56,9 @@ usage_error() { note "$1" 'Run "staymux -h" for usage.'; exit 2; }
 tmx() { tmux -S "$SOCK" "$@"; }
 
 setup() {
-    local cmd
+    local cmd known
     ((EUID != 0)) || die "refusing to run as root." "Run staymux as your own user, and sudo inside it."
-    for cmd in tmux systemctl flock; do
+    for cmd in tmux systemctl flock pkill; do
         command -v "$cmd" >/dev/null || die "$cmd is not installed."
     done
     [[ -d /run/systemd/system ]] || die "this host does not run systemd." "Use plain tmux here."
@@ -62,26 +66,24 @@ setup() {
     export XDG_RUNTIME_DIR=/run/user/$EUID
     export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
     SOCK=$XDG_RUNTIME_DIR/staymux.sock
-    # tmux refuses a terminal this host has no entry for, as over SSH from kitty or ghostty.
-    if command -v infocmp >/dev/null && ! infocmp "${TERM:-}" >/dev/null 2>&1; then
-        export TERM=xterm-256color
-    fi
-    # $TMUX is "socket,server PID,session". A program started from a session
-    # keeps it after that server has gone, and then counts as outside.
-    INSIDE=0
-    if [[ ${TMUX:-} == "$SOCK",* ]]; then
-        if [[ $TMUX == "$SOCK,$(tmx display-message -p '#{pid}' 2>/dev/null),"* ]]; then
-            INSIDE=1
-        else
-            unset TMUX
-        fi
-    fi
+    # tmux refuses a terminal this host has no entry for, as over SSH from kitty
+    # or ghostty. A small RHEL install can lack infocmp.
+    known=(infocmp "${TERM:=none}")
+    command -v infocmp >/dev/null || known=(test -e "/usr/share/terminfo/${TERM::1}/$TERM")
+    "${known[@]}" >/dev/null 2>&1 || export TERM=xterm-256color
 }
 
 # --- sessions ----------------------------------------------------------------
 
-# Compared here, since tmux's own targets also match prefixes and "NAME:WINDOW".
-has_session() { tmx list-sessions -F '#{session_name}' 2>/dev/null | grep -Fxq -e "$1"; }
+# Find the session named exactly $1 and set SESSION_ID, to use from there on:
+# tmux's own targets also match prefixes, IDs, and names of windows.
+find_session() {
+    local name
+    while IFS=: read -r SESSION_ID name; do
+        [[ $name != "$1" ]] || return 0
+    done < <(tmx list-sessions -F '#{session_id}:#{session_name}' 2>/dev/null)
+    return 1
+}
 
 valid_name() {
     local LC_ALL=C      # elsewhere A-Z can match accented letters
@@ -89,16 +91,17 @@ valid_name() {
 }
 
 ensure_linger() {
-    [[ $(loginctl show-user "$EUID" --property=Linger --value 2>/dev/null) != yes ]] || return 0
-    note "enabling lingering so that sessions survive logout (loginctl enable-linger $EUID)."
-    # loginctl itself would wait for a password where site policy wants one.
-    busctl --quiet --allow-interactive-authorization=no call org.freedesktop.login1 \
-        /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb "$EUID" true false ||
-        die "could not enable lingering, so sessions would be killed at logout." \
-            "Enable it with: loginctl enable-linger $EUID (it may ask for a password)" \
-            "Or ask an administrator to run: sudo loginctl enable-linger $EUID"
-    # logind starts the user manager in the background.
     local i
+    if [[ $(loginctl show-user "$EUID" --property=Linger --value 2>/dev/null) != yes ]]; then
+        note "enabling lingering so that sessions survive logout (loginctl enable-linger $EUID)."
+        # loginctl itself would wait for a password where site policy wants one.
+        busctl --quiet --allow-interactive-authorization=no call org.freedesktop.login1 \
+            /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb "$EUID" true false ||
+            die "could not enable lingering, so sessions would be killed at logout." \
+                "Enable it with: loginctl enable-linger $EUID (it may ask for a password)" \
+                "Or ask an administrator to run: sudo loginctl enable-linger $EUID"
+    fi
+    # logind starts the user manager in the background.
     for ((i = 0; i < 50; i++)); do
         systemctl --user show --property=Version >/dev/null 2>&1 && return 0
         sleep 0.2
@@ -112,14 +115,14 @@ ensure_linger() {
 create_session() {
     ensure_linger
     { exec 9>>"$XDG_RUNTIME_DIR/staymux.lock" && flock 9; } || die "could not lock $XDG_RUNTIME_DIR/staymux.lock."
-    if ! has_session "$1"; then
+    if ! find_session "$1"; then
         # In the background, since tmux ignores Ctrl-C while it loads ~/.tmux.conf.
         trap 'note "interrupted. tmux may still be loading your configuration." \
             "To stop it, run: staymux -k all"; exit 130' INT
         # SendSIGHUP: interactive shells ignore the SIGTERM of a stop.
         systemd-run --user --scope --quiet --slice="$SLICE" --property=SendSIGHUP=yes \
             tmux -S "$SOCK" new-session -d -s "$1" "$PANE_COMMAND" 9>&- &
-        { wait "$!" && has_session "$1"; } ||
+        { wait "$!" && find_session "$1"; } ||
             die "could not start session '$1', or it ended at once (see any error above)." \
                 "Check: systemctl --user status $SLICE; journalctl --user -n 20"
         trap - INT
@@ -129,29 +132,54 @@ create_session() {
 
 # --- keeping output after an idle logout --------------------------------------
 
-# Print the last line on this pane's screen.
-last_line() {
+# Print what this pane shows, with wrapped lines joined.
+screen_text() {
+    local rows width line read_rows=()
     if [[ $(tmux -V) != 'tmux next-3.4' ]]; then
-        tmux capture-pane -pJ -t "$TMUX_PANE" | grep '[^ ]' | tail -n 1
+        tmux capture-pane -pJ -t "$TMUX_PANE"
         return
     fi
     # RHEL 10's tmux 3.3a-13 crashes, with every session, on any capture-pane.
-    # Read the line above the cursor in copy mode: its end, then its start if it wraps.
+    # Read the rows above the cursor in copy mode; a full one goes on in the next.
+    read -r rows width < <(tmux display-message -p -t "$TMUX_PANE" '#{cursor_y} #{pane_width}')
+    for ((; rows > 0; rows--)); do
+        read_rows+=(\; display-message -p -t "$TMUX_PANE" '#{copy_cursor_line}'
+            \; send-keys -t "$TMUX_PANE" -X cursor-down)
+    done
     tmux send-keys -t "$TMUX_PANE" -X cancel 2>/dev/null
-    tmux copy-mode -t "$TMUX_PANE" \; send-keys -t "$TMUX_PANE" -X cursor-up \; \
-        display-message -p -t "$TMUX_PANE" '#{copy_cursor_line}' \; \
-        send-keys -t "$TMUX_PANE" -X start-of-line \; \
-        display-message -p -t "$TMUX_PANE" '#{copy_cursor_line}' \; \
-        send-keys -t "$TMUX_PANE" -X cancel
+    tmux copy-mode -t "$TMUX_PANE" \; send-keys -t "$TMUX_PANE" -X top-line "${read_rows[@]}" \; \
+        send-keys -t "$TMUX_PANE" -X cancel |
+        while IFS= read -r line; do
+            printf '%s' "$line"
+            ((${#line} >= width)) || echo
+        done
+}
+
+# Whether the shell that just ended was logged out for being idle: bash says so,
+# perhaps above what ~/.bash_logout prints. A later shell on the same screen that
+# ended otherwise has an "exit" or "logout" line below that.
+idle_logout() {
+    local message='timed out waiting for input: auto-logout' text
+    text=$(screen_text)
+    [[ $text == *"$message"* && ! ${text##*"$message"} =~ (exit|logout)(\ [0-9]+)?\ *($'\n'|$) ]]
+}
+
+# Detach the clients of a session with only held panes left, as if it had ended,
+# so that an unattended login can time out too. $1 is a pane about to close.
+detach_if_idle() {
+    local panes
+    panes=$(tmux list-panes -s -t "$TMUX_PANE" -F '#{pane_id} #{pane_current_command}' | grep -v "^${1:-none} ")
+    [[ -z $panes ]] || grep -qv ' staymux-idle-' <<<"$panes" ||
+        tmux detach-client -s "$(tmux display-message -p -t "$TMUX_PANE" '#{session_id}')"
 }
 
 # What tmux runs in each new pane: the user's shell, as tmux would start it,
 # with this function waiting for it. If the shell was logged out for being idle,
-# which bash reports in its last line, hold_pane takes over and the pane stays.
+# hold_pane takes over and the pane stays.
 pane_shell() {
-    local command pid status=0
+    local command pid status=0 channel
     command=$(tmux show-options -gv default-command)
-    [[ $command != *--pane-shell ]] || command=$(tmux show-options -gqv @staymux-command)
+    [[ $command != *--pane-shell* ]] || command=$(tmux show-options -gqv @staymux-command)
     # In the background, so that this function can act on a hangup at once.
     (
         trap - INT QUIT
@@ -163,91 +191,117 @@ pane_shell() {
     trap 'trap "" HUP; pkill -HUP -s 0; exit 129' HUP
     trap : INT QUIT
     while kill -0 "$pid" 2>/dev/null; do wait "$pid"; status=$?; done
+    [[ -n ${TMUX_PANE:-} ]] || exit "$status"       # a popup, which is no pane
     # tmux answers this query only once it has shown everything before it.
     stty -echo      # before asking, or the answer can show up as the last line
     printf '\e[6n'
     read -rd R -t 2 _
     stty echo
-    [[ $(last_line) == *@('timed out waiting'|auto-logout)* ]] || exit "$status"
-    exec -a staymux-idle bash "$SELF" --hold-pane       # the name tells wake_panes which to wake
+    if ! idle_logout; then
+        detach_if_idle "$TMUX_PANE"
+        exit "$status"
+    fi
+    # The process name shows wake_panes the channel to wake it on. Each hold has
+    # its own, so that a second wake can't end the next hold.
+    channel=staymux-idle-${TMUX_PANE#%}-$RANDOM
+    exec -a "$channel" bash "$SELF" --hold-pane "$channel"
 }
 
-# Keep a pane and its output, without a shell, until wake_panes wakes it. Once a
-# session has only such panes, detach its clients, as if it had ended, so that
-# an unattended login can time out too.
+# Keep a pane and its output, without a shell, until it is woken on channel $1.
 hold_pane() {
     tmux select-pane -d -t "$TMUX_PANE"     # ignore typing
-    tmux list-panes -s -t "$TMUX_PANE" -F '#{pane_current_command}' | grep -qvx staymux-idle ||
-        tmux detach-client -s "$(tmux display-message -p -t "$TMUX_PANE" '#{session_id}')"
-    tmux wait-for "$TMUX_PANE"
+    detach_if_idle
+    tmux wait-for "$1"
     tmux select-pane -e -t "$TMUX_PANE"
-    exec bash "$SELF" --pane-shell
+    eval "$PANE_COMMAND"
 }
 
+# Start a fresh shell in each held pane of the session found.
 wake_panes() {
-    local command pane
-    tmx list-panes -s -t "=$1" -F '#{pane_current_command} #{pane_id}' |
-        while read -r command pane; do
-            [[ $command != staymux-idle ]] || tmx wait-for -S "$pane"
+    local command
+    tmx list-panes -s -t "$SESSION_ID" -F '#{pane_current_command}' |
+        while read -r command; do
+            [[ $command != staymux-idle-* ]] || tmx wait-for -S "$command"
         done
 }
 
 # Have the windows and panes opened from within tmux run pane_shell too, and
-# keep the user's own default-command for it. One that ends in --pane-shell was
-# set here, perhaps by a staymux installed elsewhere.
+# keep the user's own default-command for it. One that has --pane-shell was set
+# here, perhaps by a staymux installed elsewhere.
 set_pane_command() {
     local command
     command=$(tmx show-options -gv default-command)
-    [[ $command == *--pane-shell ]] || tmx set-option -g @staymux-command "$command"
+    [[ $command == *--pane-shell* ]] || tmx set-option -g @staymux-command "$command"
     tmx set-option -g default-command "$PANE_COMMAND"
 }
 
 # --- actions -----------------------------------------------------------------
 
 open() {
-    local name names
-    [[ -z ${TMUX:-} ]] || ((INSIDE)) ||
+    local name names inside=0
+    (($# <= 1)) || usage_error "give at most one session name."
+    (($# == 0)) || [[ -n $1 ]] || usage_error "the session name is empty."
+    setup
+    # $TMUX is "socket,server PID,session". A program started from a session
+    # keeps it after that server has gone, and then counts as outside.
+    if [[ ${TMUX:-} == "$SOCK,$(tmx display-message -p '#{pid}' 2>/dev/null),"* ]]; then
+        inside=1
+    elif [[ ${TMUX:-} == "$SOCK",* ]]; then
+        unset TMUX
+    elif [[ -n ${TMUX:-} ]]; then
         die "this shell runs inside another tmux server (${TMUX%,*,*}); staymux does not nest tmux." \
             "Detach from it first (prefix key, then d), or use a terminal outside tmux, then run staymux again."
+    fi
     if (($# == 0)); then
         mapfile -t names < <(tmx list-sessions -F '#{session_name}' 2>/dev/null)
-        if ((INSIDE || ${#names[@]} > 1)); then
+        if ((inside || ${#names[@]} > 1)); then
             tmx list-sessions
             printf '\nOpen one with: staymux NAME\n'
             return
         fi
-        name=${names[0]:-${HOSTNAME%%.*}}
+        name=${HOSTNAME%%.*}
+        valid_name "$name" || name=main
+        name=${names[0]:-$name}
     else
         name=$1
     fi
-    has_session "$name" || valid_name "$name" ||
+    find_session "$name" || valid_name "$name" ||
         usage_error "invalid session name '$name': use at most 64 letters, digits, '_' and '-', not 'all'."
-    ((INSIDE)) || [[ -t 0 ]] ||
+    ((inside)) || [[ -t 0 ]] ||
         die "cannot attach to '$name': standard input is not a terminal." \
             "Over SSH, request one: ssh -t HOST staymux"
-    has_session "$name" || create_session "$name"
+    find_session "$name" || create_session "$name"
     set_pane_command
-    wake_panes "$name"
-    if ((INSIDE)); then
-        tmx switch-client -t "=$name"
+    wake_panes
+    if ((inside)); then
+        tmx switch-client -t "$SESSION_ID"
     else
-        # If the server has just gone, attaching starts one in this login. Without a config it ends at once.
-        exec tmux -f /dev/null -S "$SOCK" attach-session -t "=$name"
+        # On its own, attach-session would start a server in this login if none answers.
+        exec tmux -S "$SOCK" if-shell -F 1 "attach-session -t '$SESSION_ID'"
     fi
 }
 
 list() {
-    tmx list-sessions 2>/dev/null || printf 'No staymux sessions are running. Start one with: staymux [NAME]\n'
+    local listed
+    if listed=$(tmx list-sessions 2>&1) && [[ -n $listed ]]; then
+        printf '%s\n' "$listed"
+    elif [[ -z $listed || $listed == *@('no server running'|'No such file')* ]]; then
+        printf 'No staymux sessions are running. Start one with: staymux [NAME]\n'
+    else
+        die "tmux could not list the sessions: $listed"
+    fi
 }
 
 kill_session() {
     if [[ $1 == all ]]; then
+        # Without a runtime directory there is no user manager, so nothing to stop.
         # Inside a session this ends staymux too, and systemd finishes the stop.
-        systemctl --user stop "$SLICE" || die "could not stop $SLICE (see the error above)."
+        [[ ! -d $XDG_RUNTIME_DIR ]] || systemctl --user stop "$SLICE" ||
+            die "could not stop $SLICE (see the error above)."
         printf 'Stopped all staymux sessions.\n'
     else
-        has_session "$1" || die "no session named '$1'." "See the running sessions with: staymux -l"
-        tmx kill-session -t "=$1" && printf "Killed session '%s'.\n" "$1"
+        find_session "$1" || die "no session named '$1'." "See the running sessions with: staymux -l"
+        tmx kill-session -t "$SESSION_ID" && printf "Killed session '%s'.\n" "$1"
     fi
 }
 
@@ -257,14 +311,12 @@ case ${1:-} in
     -h | --help) alone "$@"; usage ;;
     -V | --version) alone "$@"; printf 'staymux %s\n' "$VERSION" ;;
     -l) alone "$@"; setup; list ;;
-    -k) (($# == 2)) || usage_error '-k needs one session name or "all".'
+    -k) [[ $# == 2 && -n $2 ]] || usage_error '-k needs one session name or "all".'
         setup
         kill_session "$2" ;;
     --pane-shell) pane_shell ;;     # these two are for staymux's own panes
-    --hold-pane) hold_pane ;;
+    --hold-pane) hold_pane "$2" ;;
+    --) open "${@:2}" ;;
     -*) usage_error "unknown option: $1" ;;
-    *)  (($# <= 1)) || usage_error "give at most one session name."
-        (($# == 0)) || [[ -n $1 ]] || usage_error "the session name is empty."
-        setup
-        open "$@" ;;
+    *)  open "$@" ;;
 esac

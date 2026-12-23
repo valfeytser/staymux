@@ -15,7 +15,6 @@ Changed:
 - staymux now waits for tmux to finish loading your configuration, however long it takes. Press Ctrl-C to interrupt it.
 - Use single-line tmux session names. staymux now reads one session per line.
 - A shell whose `$TMUX` names the staymux socket counts as inside staymux whenever that server answers, without checking that the shell descends from it.
-- `--` before a session name is no longer accepted.
 
 Removed:
 

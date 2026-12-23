@@ -26,6 +26,8 @@ shellcheck -x staymux tests/host/*
 
 `run-tests` sandboxes the tests with bubblewrap, and pytest refuses to run without it. Run a new fixture's first try, or any experiment with one, through it too. Set `STAYMUX_NO_SKIPS=1` to fail on any skipped test, as CI does.
 
+On RHEL 10, three tests that read a pane's text fail: its tmux 3.3a crashes on `capture-pane`.
+
 Test what a user can see through the command, in `tests/test_command.py`.
 
 The tests stub systemd. A change to how staymux works with logind, lingering or scopes needs a try on a disposable VM too; say in the pull request what you ran there and what you saw.

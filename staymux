@@ -11,13 +11,15 @@
 
 set -u
 
-readonly VERSION=1.0.0          # bump on each release; see CONTRIBUTING.md
-readonly SLICE=staymux.slice
-SELF=$(realpath -s -- "$0")
+# What pane_shell can see is named STAYMUX_* or _*: one named like a variable
+# the user exports would replace it in their shells.
+readonly STAYMUX_VERSION=1.0.0  # bump on each release; see CONTRIBUTING.md
+readonly STAYMUX_SLICE=staymux.slice
+STAYMUX_SELF=$(realpath -s -- "$0")
 # What tmux runs in each new pane, or a plain shell if this file has gone by then.
 # shellcheck disable=SC2016  # $SHELL is for the pane
-printf -v PANE_COMMAND 'test -f %q && exec bash %q --pane-shell; exec "$SHELL" -l' "$SELF" "$SELF"
-readonly SELF PANE_COMMAND
+printf -v STAYMUX_PANE_COMMAND 'test -f %q && exec bash %q --pane-shell; exec "$SHELL" -l' "$STAYMUX_SELF" "$STAYMUX_SELF"
+readonly STAYMUX_SELF STAYMUX_PANE_COMMAND
 
 usage() {
     cat <<'EOF'
@@ -54,7 +56,19 @@ die() { note "$@"; exit 1; }
 usage_error() { note "$1" 'Run "staymux -h" for usage.'; exit 2; }
 
 # -u: in another locale tmux would print "_" for each non-ASCII letter of a name.
-tmx() { tmux -u -S "$SOCK" "$@"; }
+tmx() { tmux -u -S "$STAYMUX_SOCK" "$@"; }
+
+# Print the global tmux option $1, if it is set.
+option() {
+    local value char
+    value=$(tmx show-options -gqv "$1")
+    # tmux 3.3 and 3.4 print the "$" of "$NAME" and "${NAME}" as "\$".
+    # shellcheck disable=SC2016  # the $x is for tmux to print
+    if [[ $(tmx display-message -p '$x') == '\$x' ]]; then
+        for char in {A..Z} {a..z} _ '{'; do value=${value//"\\\$$char"/"\$$char"}; done
+    fi
+    printf '%s' "$value"
+}
 
 setup() {
     local cmd known
@@ -66,7 +80,7 @@ setup() {
     # Set both from the UID: "su" leaves them unset or naming someone else's.
     export XDG_RUNTIME_DIR=/run/user/$EUID
     export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
-    SOCK=$XDG_RUNTIME_DIR/staymux.sock
+    STAYMUX_SOCK=$XDG_RUNTIME_DIR/staymux.sock
     # tmux refuses a terminal this host has no entry for, as over SSH from kitty
     # or ghostty. A small RHEL install can lack infocmp.
     known=(infocmp "${TERM:=none}")
@@ -121,11 +135,11 @@ create_session() {
         trap 'note "interrupted. tmux may still be loading your configuration." \
             "To stop it, run: staymux -k all"; exit 130' INT
         # SendSIGHUP: interactive shells ignore the SIGTERM of a stop.
-        systemd-run --user --scope --quiet --slice="$SLICE" --property=SendSIGHUP=yes \
-            tmux -S "$SOCK" new-session -d -s "$1" "$PANE_COMMAND" 9>&- &
+        systemd-run --user --scope --quiet --slice="$STAYMUX_SLICE" --property=SendSIGHUP=yes \
+            tmux -S "$STAYMUX_SOCK" new-session -d -s "$1" "$STAYMUX_PANE_COMMAND" 9>&- &
         { wait "$!" && find_session "$1"; } ||
             die "could not start session '$1', or it ended at once (see any error above)." \
-                "Check: systemctl --user status $SLICE; journalctl --user -n 20"
+                "Check: systemctl --user status $STAYMUX_SLICE; journalctl --user -n 20"
         trap - INT
     fi
     exec 9>&-
@@ -178,21 +192,22 @@ detach_if_idle() {
 # with this function waiting for it. If the shell was logged out for being idle,
 # hold_pane takes over and the pane stays.
 pane_shell() {
-    local command pid status=0 channel
-    command=$(tmux show-options -gv default-command)
-    [[ $command != *--pane-shell* ]] || command=$(tmux show-options -gqv @staymux-command)
+    local _command _pid _status=0 _channel
+    STAYMUX_SOCK=${TMUX%,*,*}
+    _command=$(option default-command)
+    [[ $_command != *--pane-shell* ]] || _command=$(option @staymux-command)
     # In the background, so that this function can act on a hangup at once.
     (
         trap - INT QUIT
-        [[ -z $command ]] || exec "$SHELL" -c "$command"
+        [[ -z $_command ]] || exec "$SHELL" -c "$_command"
         exec -a "-${SHELL##*/}" "$SHELL"
     ) <&0 &
-    pid=$!
+    _pid=$!
     # When the pane is killed, only this process is told. Tell the shell and its jobs.
     trap 'trap "" HUP; pkill -HUP -s 0; exit 129' HUP
     trap : INT QUIT
-    while kill -0 "$pid" 2>/dev/null; do wait "$pid"; status=$?; done
-    [[ -n ${TMUX_PANE:-} ]] || exit "$status"       # a popup, which is no pane
+    while kill -0 "$_pid" 2>/dev/null; do wait "$_pid"; _status=$?; done
+    [[ -n ${TMUX_PANE:-} ]] || exit "$_status"      # a popup, which is no pane
     # tmux answers this query only once it has shown everything before it.
     stty -echo      # before asking, or the answer can show up as the last line
     printf '\e[6n'
@@ -200,12 +215,12 @@ pane_shell() {
     stty echo
     if ! idle_logout; then
         detach_if_idle "$TMUX_PANE"
-        exit "$status"
+        exit "$_status"
     fi
     # The process name shows wake_panes the channel to wake it on. Each hold has
     # its own, so that a second wake can't end the next hold.
-    channel=staymux-idle-${TMUX_PANE#%}-$RANDOM
-    exec -a "$channel" bash "$SELF" --hold-pane "$channel"
+    _channel=staymux-idle-${TMUX_PANE#%}-$RANDOM
+    exec -a "$_channel" bash "$STAYMUX_SELF" --hold-pane "$_channel"
 }
 
 # Keep a pane and its output, without a shell, until it is woken on channel $1.
@@ -214,7 +229,7 @@ hold_pane() {
     detach_if_idle
     tmux wait-for "$1"
     tmux select-pane -e -t "$TMUX_PANE"
-    eval "$PANE_COMMAND"
+    eval "$STAYMUX_PANE_COMMAND"
 }
 
 # Start a fresh shell in each held pane of the session found.
@@ -231,9 +246,9 @@ wake_panes() {
 # here, perhaps by a staymux installed elsewhere.
 set_pane_command() {
     local command
-    command=$(tmx show-options -gv default-command)
+    command=$(option default-command)
     [[ $command == *--pane-shell* ]] || tmx set-option -g @staymux-command "$command"
-    tmx set-option -g default-command "$PANE_COMMAND"
+    tmx set-option -g default-command "$STAYMUX_PANE_COMMAND"
 }
 
 # --- actions -----------------------------------------------------------------
@@ -245,9 +260,9 @@ open() {
     setup
     # $TMUX is "socket,server PID,session". A program started from a session
     # keeps it after that server has gone, and then counts as outside.
-    if [[ ${TMUX:-} == "$SOCK,$(tmx display-message -p '#{pid}' 2>/dev/null),"* ]]; then
+    if [[ ${TMUX:-} == "$STAYMUX_SOCK,$(tmx display-message -p '#{pid}' 2>/dev/null),"* ]]; then
         inside=1
-    elif [[ ${TMUX:-} == "$SOCK",* ]]; then
+    elif [[ ${TMUX:-} == "$STAYMUX_SOCK",* ]]; then
         unset TMUX
     elif [[ -n ${TMUX:-} ]]; then
         die "this shell runs inside another tmux server (${TMUX%,*,*}); staymux does not nest tmux." \
@@ -278,7 +293,7 @@ open() {
         tmx switch-client -t "$SESSION_ID"
     else
         # On its own, attach-session would start a server in this login if none answers.
-        exec tmux -S "$SOCK" if-shell -F 1 "attach-session -t '$SESSION_ID'"
+        exec tmux -S "$STAYMUX_SOCK" if-shell -F 1 "attach-session -t '$SESSION_ID'"
     fi
 }
 
@@ -297,8 +312,8 @@ kill_session() {
     if [[ $1 == all ]]; then
         # Without a runtime directory there is no user manager, so nothing to stop.
         # Inside a session this ends staymux too, and systemd finishes the stop.
-        [[ ! -d $XDG_RUNTIME_DIR ]] || systemctl --user stop "$SLICE" ||
-            die "could not stop $SLICE (see the error above)."
+        [[ ! -d $XDG_RUNTIME_DIR ]] || systemctl --user stop "$STAYMUX_SLICE" ||
+            die "could not stop $STAYMUX_SLICE (see the error above)."
         printf 'Stopped all staymux sessions.\n'
     else
         find_session "$1" || die "no session named '$1'." "See the running sessions with: staymux -l"
@@ -310,7 +325,7 @@ alone() { (($# == 1)) || usage_error "$1 takes no argument."; }
 
 case ${1:-} in
     -h | --help) alone "$@"; usage ;;
-    -V | --version) alone "$@"; printf 'staymux %s\n' "$VERSION" ;;
+    -V | --version) alone "$@"; printf 'staymux %s\n' "$STAYMUX_VERSION" ;;
     -l) alone "$@"; setup; list ;;
     -k) [[ $# == 2 && -n $2 ]] || usage_error '-k needs one session name or "all".'
         setup

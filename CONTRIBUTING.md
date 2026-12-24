@@ -40,5 +40,5 @@ Keep private information out of commits, branch names, pull requests, issues and
 
 Versions follow MAJOR.MINOR.PATCH: MAJOR for changes that break existing use or leave running servers behind, MINOR for new features, PATCH for fixes. A pull request that changes what users see adds a line to CHANGELOG.md under an `## Unreleased` heading at the top, starting that heading if it isn't there yet.
 
-1. In a pull request, rename `## Unreleased` to the new version and set `VERSION` in `staymux` to match.
+1. In a pull request, rename `## Unreleased` to the new version and set `STAYMUX_VERSION` in `staymux` to match.
 2. Once it's merged, tag the merge commit `vX.Y.Z` and push the tag.

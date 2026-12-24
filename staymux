@@ -13,7 +13,7 @@ set -u
 
 # What pane_shell can see is named STAYMUX_* or _*: one named like a variable
 # the user exports would replace it in their shells.
-readonly STAYMUX_VERSION=1.0.0  # bump on each release; see CONTRIBUTING.md
+readonly STAYMUX_VERSION=2.0.0  # bump on each release; see CONTRIBUTING.md
 readonly STAYMUX_SLICE=staymux.slice
 STAYMUX_SELF=$(realpath -s -- "$0")
 # What tmux runs in each new pane, or a plain shell if this file has gone by then.

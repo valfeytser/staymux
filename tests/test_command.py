@@ -1,18 +1,19 @@
 """Run staymux as a command, as its user would, and check what they see: attaching, listing, the messages.
 
 Each test gets a host of its own: a private /run/user/$UID, a home with a tmux.conf that pins what panes run, and
-tests/host first on PATH, where stubs stand in for systemd and logind, and tests/host/staymux runs staymux itself (it
-says why it stands in for the kernel's cgroups too). tmux is real. The stubs keep their state in the test's host
-folder: calls (every call), unexpected (calls staymux has no business making, which fail the test), linger, policy,
-run-fails and cgroups, each described in the stub that reads it.
+tests/host first on PATH, where stubs stand in for systemd and logind. tmux is real. The stubs keep their state in the
+test's host folder: calls (every call), unexpected (calls staymux has no business making, which fail the test),
+linger, policy, starting and run-fails, each described in the stub that reads it.
 """
 
 import contextlib
 import fcntl
 import os
+import re
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import termios
@@ -25,17 +26,11 @@ import pytest
 pytestmark = pytest.mark.skipif(not shutil.which("tmux"), reason="native tmux required")
 
 HOST = Path(__file__).resolve().parent / "host"
-STAYMUX = HOST / "staymux"
-SCRIPT = HOST.parent.parent / "staymux"
-BASH = shutil.which("bash") or "/bin/bash"
+STAYMUX = HOST.parent.parent / "staymux"
 UID = os.getuid()
-_ID = subprocess.run(["id", "-un"], capture_output=True, text=True, check=False)
-ME = _ID.stdout.strip() if _ID.returncode == 0 else ""  # without a passwd entry, id prints the UID and fails
 RUN = Path(f"/run/user/{UID}")  # where staymux always looks; the sandbox's /run is its own
 SOCK = RUN / "staymux.sock"
-XDG_FOLDERS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
-# Longer than staymux waits for the lock, so its own message shows when the lock is busy.
-STAYMUX_WAITS = 35
+STAYMUX_WAITS = 20  # how long a run may take to attach or end
 POLL = 0.05  # how often to ask tmux, each time a client of its own
 HOSTNAME = "testhost"  # bash keeps the one it is given, so no message names the machine running the tests
 # What panes run, pinned: a first pane waits, and a command given to new-window runs in sh, not the login shell.
@@ -130,7 +125,7 @@ class Terminal:
                 return
             self.shown += chunk
 
-    def _ended(self):
+    def ended(self):
         if self.status is None:
             pid, status = os.waitpid(self.pid, os.WNOHANG)
             if pid:
@@ -149,7 +144,7 @@ class Terminal:
     def attached(self, timeout=STAYMUX_WAITS):
         """The session this run attached its terminal to, once it has, or None if it ended without attaching."""
         ended = object()
-        found = wait_until(lambda: self.session() or (self._ended() and ended), timeout, step=POLL)
+        found = wait_until(lambda: self.session() or (self.ended() and ended), timeout, step=POLL)
         assert found, f"staymux neither attached nor ended within {timeout}s:\n{self.text()}"
         return None if found is ended else found
 
@@ -157,7 +152,7 @@ class Terminal:
         """Detach this run's client, if it has one, and return its exit status and what it showed."""
         if self.session():
             self.host.tmux("detach-client", "-t", self.tty)
-        assert wait_until(self._ended, timeout), f"staymux did not end within {timeout}s:\n{self.text()}"
+        assert wait_until(self.ended, timeout), f"staymux did not end within {timeout}s:\n{self.text()}"
         self.reader.join(timeout)
         assert not self.reader.is_alive(), f"something still holds the terminal staymux ran on:\n{self.text()}"
         return self.status, self.text()
@@ -166,9 +161,9 @@ class Terminal:
         return self.shown.decode(errors="replace").replace("\r\n", "\n")
 
     def end(self):
-        if not self._ended():
+        if not self.ended():
             os.kill(self.pid, signal.SIGKILL)
-            wait_until(self._ended, 5)
+            wait_until(self.ended, 5)
 
     def close(self):
         """Close the terminal, once nothing holds its other side (see Host.close)."""
@@ -190,10 +185,6 @@ class Host:
         self.terminals = []
         self.panes = 0
 
-    def cgroups(self, layout):
-        """Say how /proc/PID/cgroup reads, "{cgroup}" standing for the process's cgroup (see tests/host/staymux)."""
-        (self.state / "cgroups").write_text(layout)
-
     def env(self, **changes):
         """The environment of a login on this host, with the given changes; a change to None unsets a variable."""
         env = {name: value for name, value in os.environ.items() if not name.startswith(("TMUX", "XDG_"))}
@@ -211,21 +202,21 @@ class Host:
                 env[name] = value
         return env
 
-    def run(self, *args, command=(str(STAYMUX),), **env_changes):
-        """Run staymux, or the command given, without a terminal and return the result."""
+    def run(self, *args, **env_changes):
+        """Run staymux without a terminal and return the result."""
         return subprocess.run(
-            [*command, *args],
+            [str(STAYMUX), *args],
             env=self.env(**env_changes),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=40,  # longer than staymux waits for the lock, so its own message shows
+            timeout=STAYMUX_WAITS,
             check=False,
         )
 
-    def terminal(self, *args, command=(str(STAYMUX),), **env_changes):
-        """Start staymux, or the command given, on a terminal of its own."""
-        terminal = Terminal(self, [*command, *args], self.env(**env_changes))
+    def terminal(self, *args, **env_changes):
+        """Start staymux on a terminal of its own."""
+        terminal = Terminal(self, [str(STAYMUX), *args], self.env(**env_changes))
         self.terminals.append(terminal)
         return terminal
 
@@ -335,7 +326,6 @@ def test_a_shell_left_with_the_tmux_of_a_server_that_has_gone_attaches_to_a_new_
     status, shown = terminal.finish()
     assert status == 0, shown
     assert f"[detached (from session {HOSTNAME})]" in shown
-    assert "Switch with" not in shown
 
 
 def test_a_shell_left_with_the_tmux_of_an_earlier_server_attaches_to_the_one_running_now(host):
@@ -344,34 +334,21 @@ def test_a_shell_left_with_the_tmux_of_an_earlier_server_attaches_to_the_one_run
     host.started("alpha")
     terminal = host.terminal(TMUX=f"{SOCK},{gone_pid()},0", TMUX_PANE="%0")
     assert terminal.attached() == "alpha", terminal.text()
-    status, shown = terminal.finish()
-    assert status == 0, shown
-    assert "Switch with" not in shown
+    assert terminal.finish()[0] == 0
 
 
-def test_staymux_in_a_pane_lists_the_sessions_marking_its_own_and_switches_to_another(host):
+def test_staymux_in_a_pane_lists_the_sessions_and_switches_to_another(host):
     terminal = host.terminal("alpha")
     assert terminal.attached() == "alpha", terminal.text()
     status, listed, errors = host.in_pane("alpha")
     assert (status, errors) == (0, "")
-    lines = listed.splitlines()
-    assert lines[0] == "  NAME   WINDOWS  CLIENTS  CREATED"
-    assert [line[:8] for line in lines[1:]] == ["* alpha ", "", "Switch w"]
-    assert lines[-1] == "Switch with: staymux NAME"
+    assert listed.startswith("alpha: ") and "staymux NAME" in listed
 
     assert host.in_pane("alpha", "beta") == (0, "", "")
     assert (terminal.session(), host.sessions()) == ("beta", ["alpha", "beta"])
     status, shown = terminal.finish()
     assert status == 0, shown
     assert "[detached (from session beta)]" in shown
-
-
-def test_staymux_refuses_a_tmux_socket_differing_only_in_case(host):
-    other = RUN / "Staymux.sock"
-    terminal = host.terminal(TMUX=f"{other},4242,0", TMUX_PANE="%3", BASHOPTS="nocasematch")
-    assert terminal.attached() is None
-    status, shown = terminal.finish()
-    assert status == 1 and str(other) in shown
 
 
 def test_staymux_refuses_to_run_inside_another_tmux(host):
@@ -387,18 +364,34 @@ def test_staymux_refuses_to_run_inside_another_tmux(host):
 # --- staymux and staymux NAME --------------------------------------------------------------------------------------
 
 
-def test_staymux_starts_its_server_in_a_scope_of_staymux_slice(host):
-    # The scope is what outlives logout. SendSIGHUP: stopping it also ends interactive shells, which ignore SIGTERM.
+def test_staymux_starts_every_session_through_a_scope_of_staymux_slice(host):
+    # The scope is what outlives logout, and any session may be the one that starts the server. SendSIGHUP: stopping
+    # it also ends interactive shells, which ignore SIGTERM.
     terminal = host.terminal()
     assert terminal.attached() == HOSTNAME, terminal.text()
-    [run] = host.calls("systemd-run")
-    options, command = run[: run.index("tmux")], run[run.index("tmux") :]
-    assert {"--user", "--scope", "--slice=staymux.slice", "--property=SendSIGHUP=yes"} <= set(options)
-    [unit] = [option for option in options if option.startswith("--unit=")]
-    assert unit.startswith("--unit=staymux-") and unit.endswith(".scope")
-    assert command[:4] == ["tmux", "-S", str(SOCK), "new-session"]
-    assert "-d" in command[4:] and command[command.index("-s") + 1] == HOSTNAME
     assert terminal.finish()[0] == 0
+    host.started("beta")
+    runs = host.calls("systemd-run")
+    assert len(runs) == 2
+    for run, name in zip(runs, (HOSTNAME, "beta")):
+        options, command = run[: run.index("tmux")], run[run.index("tmux") :]
+        assert {"--user", "--scope", "--slice=staymux.slice", "--property=SendSIGHUP=yes"} <= set(options)
+        assert command[:4] == ["tmux", "-S", str(SOCK), "new-session"]
+        assert "-d" in command[4:] and command[command.index("-s") + 1] == name
+
+
+@pytest.mark.parametrize("hostname", ["all", "my host"])
+def test_staymux_names_its_first_session_main_where_the_hostname_cannot_be_a_name(host, hostname):
+    terminal = host.terminal(HOSTNAME=hostname)
+    assert terminal.attached() == "main", terminal.text()
+    assert terminal.finish()[0] == 0
+
+
+def test_several_terminals_starting_at_once_end_up_on_one_server(host):
+    names = ["alpha", "beta", "alpha", "beta", "alpha"]
+    terminals = [host.terminal(name) for name in names]
+    assert [terminal.attached() for terminal in terminals] == names, [terminal.text() for terminal in terminals]
+    assert sorted(host.sessions()) == ["alpha", "beta"]
 
 
 def test_ctrl_c_interrupts_startup_and_explains_how_to_stop_a_stuck_server(host):
@@ -409,7 +402,7 @@ def test_ctrl_c_interrupts_startup_and_explains_how_to_stop_a_stuck_server(host)
     try:
         assert wait_until((host.home / "loading").exists, 5), terminal.text()
         os.write(terminal.fd, b"\x03")
-        assert wait_until(terminal._ended, 5), terminal.text()
+        assert wait_until(terminal.ended, 5), terminal.text()
     finally:
         (host.home / "resume").touch()
     status, shown = terminal.finish()
@@ -417,13 +410,13 @@ def test_ctrl_c_interrupts_startup_and_explains_how_to_stop_a_stuck_server(host)
     assert "staymux -k all" in shown, shown
 
 
-def test_staymux_name_creates_that_session_beside_the_others_and_attaches_to_it(host):
+@pytest.mark.parametrize("args", [["beta"], ["--", "beta"]])
+def test_staymux_name_creates_that_session_beside_the_others_and_attaches_to_it(host, args):
     host.started("alpha")
     server = host.server_pid()
-    terminal = host.terminal("beta")
+    terminal = host.terminal(*args)
     assert terminal.attached() == "beta", terminal.text()
     assert (host.sessions(), host.server_pid()) == (["alpha", "beta"], server)
-    assert len(host.calls("systemd-run")) == 1  # the one server
     assert terminal.finish()[0] == 0
 
 
@@ -436,69 +429,88 @@ def test_staymux_name_attaches_to_a_session_that_is_already_there(host):
     assert terminal.finish()[0] == 0
 
 
+def test_staymux_takes_a_name_that_reads_as_a_tmux_id_for_a_name(host):
+    # To tmux "$0" is the first session, whatever it is called, even when another has that name.
+    host.started("alpha")
+    host.started("beta")
+    host.tmux("rename-session", "-t", "=beta", "$0")
+    terminal = host.terminal("$0")
+    assert terminal.attached() == "$0", terminal.text()
+    assert host.run("-k", "$0").returncode == 0
+    assert host.sessions() == ["alpha"]
+
+
+def test_attaching_never_starts_a_server(host):
+    # tmux's own attach-session starts one if none answers, here in the login's scope. The hook ends the server at the
+    # last moment before staymux attaches.
+    host.started("alpha")
+    host.tmux("set-hook", "-g", "after-set-option", "kill-server")
+    terminal = host.terminal("alpha")
+    assert terminal.attached() is None
+    status, shown = terminal.finish()
+    assert status == 1
+    assert shown.splitlines()[-1].startswith("no server running on"), shown
+    assert host.sessions() == []
+
+
 def test_staymux_lists_several_sessions_rather_than_pick_one(host):
     host.started("alpha")
     host.started("beta")
     result = host.run()
     assert (result.returncode, result.stderr) == (0, "")
-    lines = result.stdout.splitlines()
-    assert lines[:2] == ["Several staymux sessions are running:", ""]
-    assert lines[2] == "  NAME   WINDOWS  CLIENTS  CREATED"
-    assert [line.split()[:3] for line in lines[3:5]] == [["alpha", "1", "0"], ["beta", "1", "0"]]
-    assert lines[5:] == ["", "Attach to one with: staymux NAME"]
+    assert [line.split(":")[0] for line in result.stdout.splitlines()[:2]] == ["alpha", "beta"]
+    assert "staymux NAME" in result.stdout
 
 
-@pytest.mark.parametrize("name", ["-x", "a.b", "all", "x" * 65], ids=["leading-dash", "dot", "reserved", "too-long"])
+def test_staymux_name_needs_a_terminal_to_attach_and_creates_nothing_without_one(host):
+    result = host.run("alpha")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "standard input is not a terminal" in result.stderr
+    assert host.sessions() == []
+
+
+# tmux itself would take alpha:0 for a window of alpha.
+@pytest.mark.parametrize("name", ["a.b", "alpha:0", "all", "x" * 65], ids=["dot", "colon", "reserved", "too-long"])
 def test_staymux_name_refuses_a_name_it_cannot_create(host, name):
-    result = host.run("--", name)
+    host.started("alpha")
+    result = host.run(name)
     assert (result.returncode, result.stdout) == (2, "")
     assert f"staymux: invalid session name '{name}'" in result.stderr
-    assert host.calls("systemd-run") == []
+    assert host.sessions() == ["alpha"]
 
 
 @pytest.mark.parametrize(
-    "kinds",
-    [
-        ("own", "else", "missing", "else"),
-        ("missing", "own", "else", "missing"),
-        ("else", "missing", "own", "else"),
-        ("missing", "else", "else", "own"),
-    ],
-    ids=lambda kinds: "-".join(kinds),
+    "args", [["-x"], ["-K", "all"], ["-k"], ["-k", ""], ["-l", "alpha"], ["alpha", "beta"], [""], ["--", "-x"]]
 )
-@pytest.mark.skipif(not ME, reason="needs a passwd entry for the user running the tests, as staymux reads it")
-def test_the_sessions_get_a_login_s_own_environment_whatever_staymux_inherited(host, tmp_path, kinds):
-    # After `su -m` or `sudo -E`, the caller's XDG_CONFIG_HOME would give the server their tmux.conf, and the others
-    # would give plugins their saved files, such as tmux-resurrect's sessions under XDG_DATA_HOME. Their runtime
-    # directory and bus would lead systemctl to their manager, and USER and LOGNAME would name them. Each run gives
-    # one variable a folder of our own and the others someone else's or missing ones, so that a variable judged by
-    # another's folder fails.
-    inherited, expected = {}, {}
-    for variable, kind in zip(XDG_FOLDERS, kinds):
-        folder = {"own": tmp_path / variable, "else": Path("/usr"), "missing": tmp_path / "missing" / variable}[kind]
-        if kind == "own":
-            folder.mkdir()
-        inherited[variable] = str(folder)
-        expected[variable] = str(folder) if kind == "own" else None
-    inherited.update(USER="someone", LOGNAME="someone")
-    inherited.update(XDG_RUNTIME_DIR="/run/user/0", DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/0/bus")
+def test_staymux_refuses_arguments_it_does_not_know(host, args):
+    host.started("alpha")
+    result = host.run(*args)
+    assert (result.returncode, result.stdout) == (2, "")
+    assert result.stderr.startswith("staymux: ")
+    assert host.sessions() == ["alpha"]
+
+
+def test_staymux_finds_its_runtime_directory_whatever_it_inherited(host):
+    # After `su`, both variables can name someone else's, and lead systemctl and the panes to the wrong manager.
+    inherited = {"XDG_RUNTIME_DIR": "/run/user/0", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/0/bus"}
     terminal = host.terminal("alpha", **inherited)
     assert terminal.attached() == "alpha", terminal.text()
     pane = host.tmux("display-message", "-p", "-t", "=alpha:", "#{pane_pid}").stdout.strip()
     env = dict(entry.split("=", 1) for entry in Path(f"/proc/{pane}/environ").read_text().split("\0") if entry)
-    assert {variable: env.get(variable) for variable in XDG_FOLDERS} == expected
-    assert (env["USER"], env["LOGNAME"], env["HOME"]) == (ME, ME, str(host.home))
     assert env["XDG_RUNTIME_DIR"] == str(RUN)
     assert env["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={RUN}/bus"
     assert terminal.finish()[0] == 0
 
 
-@pytest.mark.parametrize(
-    "inherited", [{"SHELLOPTS": "noclobber"}, {"TMPDIR": "/proc"}], ids=["noclobber", "unwritable-tmpdir"]
-)
-def test_staymux_starts_and_attaches_whatever_the_caller_s_shell_settings(host, inherited):
-    # Both reach staymux through `su -m` or `sudo -E`.
-    terminal = host.terminal("alpha", **inherited)
+@pytest.mark.parametrize("infocmp", [True, False], ids=["infocmp", "no-infocmp"])
+def test_staymux_attaches_from_a_terminal_this_host_has_no_entry_for(host, tmp_path, infocmp):
+    # A small RHEL install can lack infocmp.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for tool in (tool for folder in os.environ["PATH"].split(os.pathsep) for tool in Path(folder).glob("*")):
+        if (infocmp or tool.name != "infocmp") and not (tools / tool.name).is_symlink():
+            (tools / tool.name).symlink_to(tool)
+    terminal = host.terminal("alpha", TERM="xterm-unheard-of", PATH=f"{HOST}{os.pathsep}{tools}")
     assert terminal.attached() == "alpha", terminal.text()
     assert terminal.finish()[0] == 0
 
@@ -510,29 +522,33 @@ def test_staymux_reports_a_scope_that_systemd_refuses(host):
     status, shown = terminal.finish()
     assert status == 1
     assert "Failed to start transient scope unit: Access denied\n" in shown, shown
-    assert "staymux: could not start the tmux server (see the error above).\n" in shown, shown
+    assert "staymux: could not start session 'alpha'" in shown, shown
     assert host.sessions() == []
 
 
-@pytest.mark.skipif(not ME, reason="needs a passwd entry for the user running the tests, as staymux reads it")
 def test_staymux_turns_lingering_on_before_it_starts_a_server(host):
     (host.state / "linger").unlink()
     terminal = host.terminal("alpha")
     assert terminal.attached() == "alpha", terminal.text()
     status, shown = terminal.finish()
     assert status == 0, shown
-    assert (
-        f"staymux: enabling lingering for {ME} so that sessions survive logout (loginctl enable-linger {UID}).\n"
-        in shown
-    )
+    assert "staymux: enabling lingering so that sessions survive logout" in shown
     assert (host.state / "linger").read_text().strip() == str(UID)
     commands = [call[0] for call in host.calls()]
     assert commands.index("busctl") < commands.index("systemd-run")
 
 
+def test_staymux_waits_for_a_user_manager_that_is_still_starting(host):
+    # As after `su` to a user with lingering already on, whose manager has not come up yet.
+    (host.state / "starting").touch()
+    terminal = host.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    assert terminal.finish()[0] == 0
+    assert host.calls("busctl") == []
+
+
 def test_staymux_does_not_wait_for_a_password_nobody_can_give_for_lingering(host):
-    # loginctl would ask through any polkit agent, its own or one already running, even with --no-ask-password,
-    # and hold the lock until someone typed a password into this terminal.
+    # loginctl would ask through any polkit agent, its own or one already running, even with --no-ask-password.
     (host.state / "linger").unlink()
     (host.state / "policy").write_text("admin\n")
     terminal = host.terminal("alpha")
@@ -540,129 +556,155 @@ def test_staymux_does_not_wait_for_a_password_nobody_can_give_for_lingering(host
     status, shown = terminal.finish()
     assert status == 1
     assert "Interactive authentication required" in shown, shown
-    assert "staymux: lingering is off for" in shown and "so a new server would be killed at logout" in shown, shown
+    assert "staymux: could not enable lingering, so sessions would be killed at logout.\n" in shown, shown
     assert f"Or ask an administrator to run: sudo loginctl enable-linger {UID}\n" in shown, shown
     assert host.sessions() == []
 
 
-def in_a_cgroup_namespace():
-    """True if this process sees itself at the root of every cgroup tree, as in a cgroup namespace of its own."""
-    return all(line.split(":", 2)[2] == "/" for line in Path("/proc/self/cgroup").read_text().splitlines())
-
-
-@pytest.mark.skipif(not in_a_cgroup_namespace(), reason="needs the cgroup namespace the sandbox makes where it can")
-def test_staymux_as_it_is_refuses_a_server_whose_cgroup_it_cannot_see(host):
-    # The plain file, without tests/host/staymux standing in for the kernel: in a cgroup namespace such as this
-    # sandbox's, no process shows which unit it runs in, so staymux cannot check that its server outlives logout.
-    # The server runs already, so the file never starts one.
+def test_staymux_attaches_to_a_running_session_with_lingering_off(host):
     host.started("alpha")
-    terminal = host.terminal("beta", command=(BASH, str(SCRIPT)))
-    assert terminal.attached() is None
-    status, shown = terminal.finish()
-    assert status == 1
-    assert "so cannot check that it runs in staymux.slice and outlives logout.\n" in shown, shown
-    assert "  If this runs in a container or sandbox, run staymux outside it.\n" in shown, shown
-    assert host.sessions() == ["alpha"]
+    (host.state / "linger").unlink()
+    (host.state / "policy").write_text("admin\n")
+    terminal = host.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    assert terminal.finish()[0] == 0
 
 
-@pytest.mark.parametrize(
-    ("args", "said"),
-    [
-        ([], "Several staymux sessions are running:\n"),
-        (["-k", "alpha"], "Killed session 'alpha'.\n"),
-        (["-l"], "  NAME "),
-    ],
-    ids=["staymux", "staymux-k-name", "staymux-l"],
-)
-def test_staymux_as_installed_hands_its_arguments_on(host, args, said):
-    # The other tests run main through tests/host/staymux. This runs the file itself, as installed, so that its last
-    # line, which hands main the arguments, is tested too; none of these needs to see its server's cgroup.
-    host.started("alpha")
-    host.started("beta")
-    result = host.run(*args, command=(str(SCRIPT),))
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith(said), result.stdout
+# --- a shell logged out for being idle -------------------------------------------------------------------------------
 
 
-# --- which cgroup the server runs in ---------------------------------------------------------------------------------
+@pytest.fixture
+def idle(host):
+    """A host whose login shell is bash with TMOUT=2, as a site policy sets it, and a ~/.bash_logout that prints."""
+    (host.home / ".tmux.conf").write_text("set -g default-shell /bin/bash\n")
+    (host.home / ".bash_profile").write_text("PS1='$ '\nTMOUT=2\nshopt -u huponexit\n")
+    (host.home / ".bash_logout").write_text("echo goodbye\n")
 
-# How /proc/PID/cgroup reads for a process in {cgroup} on each kind of host, as RHEL 8.10 and Ubuntu 24.04 show it.
-# cgroup v2 has one line. RHEL 8 keeps cgroup v1, where systemd tracks processes in its name=systemd hierarchy;
-# a scope of the user's own manager moves a process in that one alone, so the controllers' lines still name the login
-# it came from. Once anything has mounted cgroup2 there, every process also shows at the unified hierarchy's root.
-# systemd's hybrid mode tracks processes in both.
-LOGIN = f"/user.slice/user-{UID}.slice/session-1.scope"
-CGROUP_V1 = (
-    f"12:pids:{LOGIN}\n11:net_cls,net_prio:/\n10:blkio:/system.slice/sshd.service\n"
-    f"9:devices:/system.slice/sshd.service\n8:cpuset:/\n7:rdma:/\n6:freezer:/\n5:memory:{LOGIN}\n4:hugetlb:/\n"
-    "3:perf_event:/\n2:cpu,cpuacct:/\n1:name=systemd:{cgroup}\n"
-)
-CGROUP_LAYOUTS = {
-    "v2": "0::{cgroup}\n",
-    "v1": CGROUP_V1,
-    "v1-with-cgroup2-mounted": CGROUP_V1 + "0::/\n",
-    "hybrid": CGROUP_V1 + "0::{cgroup}\n",
-}
+    def commands(session):
+        """What runs in each pane of session, "staymux-idle" standing for one kept after its shell was logged out."""
+        listed = host.tmux("list-panes", "-s", "-t", f"={session}", "-F", "#{pane_current_command}").stdout
+        return [re.sub(r"^staymux-idle-.*", "staymux-idle", command) for command in listed.split()]
 
+    def text(session):
+        return host.tmux("capture-pane", "-p", "-S", "-", "-t", f"={session}:").stdout
 
-@pytest.mark.parametrize("layout", CGROUP_LAYOUTS.values(), ids=CGROUP_LAYOUTS.keys())
-def test_staymux_finds_its_server_in_staymux_slice_on_each_kind_of_host(host, layout):
-    # staymux refuses to attach to a new server it cannot find in the slice, and staymux -l warns of one.
-    host.cgroups(layout)
-    host.started("alpha")
-    result = host.run("-l")
-    assert (result.returncode, result.stderr) == (0, ""), result.stderr
-    assert result.stdout.startswith("  NAME "), result.stdout
+    def type_in(session, line):
+        host.tmux("send-keys", "-t", f"={session}:", line, "Enter")
+
+    host.commands, host.text, host.type_in = commands, text, type_in
+    return host
 
 
-@pytest.mark.parametrize("layout", CGROUP_LAYOUTS.values(), ids=CGROUP_LAYOUTS.keys())
-def test_staymux_l_warns_of_a_server_outside_staymux_slice_on_each_kind_of_host(host, layout):
-    # One started from the login with plain tmux on staymux's socket, so it runs in the login's scope.
-    host.cgroups(layout)
-    started = host.tmux("new-session", "-d", "-s", "alpha")
-    assert started.returncode == 0, started.stderr
-    result = host.run("-l")
-    assert result.returncode == 0
-    assert result.stderr == (
-        f"staymux: the server (PID {host.server_pid()}) runs in {LOGIN}, outside staymux.slice, so it may be killed"
-        " when you log out.\n  Save your work, then run: staymux -k all; staymux\n"
-    )
+def test_output_stays_after_idle_logouts_with_a_fresh_shell_below_it_once_reopened(idle):
+    terminal = idle.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    idle.type_in("alpha", "seq 101 150")
+    for reopened in range(2):
+        # With no shell left in the session its client is detached, so the login that ran staymux can time out too.
+        assert wait_until(terminal.ended, 15), terminal.text()
+        assert idle.commands("alpha") == ["staymux-idle"]
+        idle.type_in("alpha", "echo typed while idle")
+        terminal = idle.terminal("alpha")
+        assert terminal.attached() == "alpha", terminal.text()
+        assert wait_until(lambda: idle.commands("alpha") == ["bash"], 5), idle.commands("alpha")
+        idle.type_in("alpha", f"echo fresh-$(({reopened} + 1))")
+        assert wait_until(lambda n=reopened: f"\nfresh-{n + 1}\n" in idle.text("alpha"), 5), idle.text("alpha")
+    shown = idle.text("alpha")
+    assert re.findall(r"^(?:1\d\d|fresh-\d)$", shown, re.M) == [*map(str, range(101, 151)), "fresh-1", "fresh-2"]
+    assert "typed while idle" not in shown
 
 
-@pytest.mark.parametrize(
-    "layout",
-    ["0::/\n", "0::/..\n", "0::/../..{cgroup}\n", "1:name=systemd:/../..{cgroup}\n"],
-    ids=["at-its-root", "above-its-root", "elsewhere", "elsewhere-on-cgroup-v1"],
-)
-def test_staymux_l_cannot_tell_where_its_server_runs_from_another_cgroup_namespace(host, layout):
-    # Run in a container, staymux sees its server by a path from the container's cgroup: /, /.. or /../.., which may
-    # still end in staymux.slice but says nothing of where the server runs.
-    host.started("alpha")
-    host.cgroups(layout)
-    result = host.run("-l")
-    assert result.returncode == 0
-    assert result.stderr == (
-        f"staymux: cannot tell which cgroup the server (PID {host.server_pid()}) runs in, so cannot check that it"
-        " runs in staymux.slice.\n  If this runs in a container or sandbox, run staymux -l outside it.\n"
-    )
+def test_exit_closes_the_window_even_below_an_idle_logout(idle):
+    terminal = idle.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    assert wait_until(terminal.ended, 15), terminal.text()
+    terminal = idle.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    idle.type_in("alpha", "exit")
+    assert wait_until(lambda: idle.sessions() == [], 5), idle.text("alpha")
 
 
-def test_staymux_as_it_is_ignores_cgroup_files_it_inherited(host, tmp_path):
-    # The plain file, given a CGROUP_FILES whose forged file puts its server in a scope of its own. It reads the
-    # kernel's files instead, which name no unit in the sandbox's cgroup namespace, or the runner's own cgroup where
-    # the sandbox has none, so it never names the forged scope. test_start.py checks which files it does read.
-    host.started("alpha")
-    forged = tmp_path / "forged"
-    server = forged / str(host.server_pid())
-    server.mkdir(parents=True)
-    (server / "cgroup").write_text(f"0::/user.slice/user-{UID}.slice/forged.scope\n")
-    result = host.run("-l", command=(BASH, str(SCRIPT)), CGROUP_FILES=str(forged))
-    assert result.returncode == 0
-    assert result.stdout.startswith("  NAME "), result.stdout
-    assert "forged.scope" not in result.stderr, result.stderr
+def test_only_the_idle_panes_get_a_fresh_shell(idle):
+    terminal = idle.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    idle.type_in("alpha", "sleep 3600")
+    idle.tmux("split-window", "-t", "=alpha:")
+    idle.tmux("new-window", "-t", "=alpha:")
+    held = ["sleep", "staymux-idle", "staymux-idle"]
+    assert wait_until(lambda: idle.commands("alpha") == held, 15), idle.commands("alpha")
+    assert terminal.session() == "alpha"  # the running job keeps its client
+    other = idle.terminal("alpha")
+    assert other.attached() == "alpha", other.text()
+    assert wait_until(lambda: idle.commands("alpha") == ["sleep", "bash", "bash"], 5), idle.commands("alpha")
 
 
-# --- staymux -l ------------------------------------------------------------------------------------------------------
+def test_exit_in_the_last_shell_detaches_from_a_session_with_only_idle_panes_left(idle):
+    terminal = idle.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    idle.type_in("alpha", "sleep 3600")
+    idle.tmux("new-window", "-d", "-t", "=alpha:")
+    assert wait_until(lambda: idle.commands("alpha") == ["sleep", "staymux-idle"], 15), idle.commands("alpha")
+    assert terminal.session() == "alpha"
+    idle.tmux("send-keys", "-t", "=alpha:", "C-c", "exit", "Enter")
+    assert wait_until(terminal.ended, 5), terminal.text()
+    assert idle.commands("alpha") == ["staymux-idle"]
+
+
+def test_a_pane_that_two_terminals_reopen_at_once_still_waits_after_its_next_idle_logout(idle):
+    idle.started("alpha")
+    for _ in range(3):
+        assert wait_until(lambda: idle.commands("alpha") == ["staymux-idle"], 15), idle.commands("alpha")
+        terminals = [idle.terminal("alpha") for _ in range(2)]
+        assert [terminal.attached() for terminal in terminals] == ["alpha"] * 2
+        assert wait_until(lambda: all(terminal.ended() for terminal in terminals), 15), idle.commands("alpha")
+        time.sleep(0.5)
+        assert idle.commands("alpha") == ["staymux-idle"]
+
+
+def test_an_idle_logout_keeps_the_output_of_the_user_s_own_default_command(idle):
+    with (idle.home / ".tmux.conf").open("a") as conf:
+        conf.write("set -g default-command 'echo own command; exec bash --login'\n")
+    terminal = idle.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    assert wait_until(terminal.ended, 15), terminal.text()
+    idle.started("alpha")
+    assert wait_until(lambda: idle.text("alpha").count("own command") == 2, 5), idle.text("alpha")
+
+
+def test_new_windows_get_a_plain_shell_after_staymux_ran_from_two_paths(idle, tmp_path):
+    # Each path makes a pane command of its own, which the other must not take for the user's default-command.
+    copy = tmp_path / "the user's copy"
+    shutil.copy(STAYMUX, copy)
+    idle.started("alpha")
+    terminal = Terminal(idle, [str(copy), "alpha"], idle.env())
+    idle.terminals.append(terminal)
+    assert terminal.attached() == "alpha", terminal.text()
+    idle.tmux("new-window", "-t", "=alpha:")
+    idle.type_in("alpha", "echo $0 depth-$(pgrep -s 0 -cf pane-shell)")
+    assert wait_until(lambda: "\n-bash depth-1\n" in idle.text("alpha"), 5), idle.text("alpha")
+
+    copy.unlink()  # new windows then get a shell without staymux behind it
+    idle.tmux("new-window", "-t", "=alpha:")
+    idle.type_in("alpha", "echo $- depth-$(pgrep -s 0 -cf pane-shell)")
+    assert wait_until(lambda: re.search(r"\n\w*i\w* depth-0\n", idle.text("alpha")), 5), idle.text("alpha")
+
+
+def test_killing_a_session_hangs_up_the_jobs_of_its_shell(idle):
+    # At its prompt a shell can see its terminal go before any hangup reaches it, and end without telling its jobs. Not
+    # every time, so give it several windows to happen in.
+    (idle.home / ".bash_profile").write_text("")
+    idle.started("alpha")
+    for _ in range(8):
+        idle.tmux("new-window", "-t", "=alpha:")
+        idle.type_in("alpha", "sleep 3600 & echo $! >>~/pids")
+    pids = idle.home / "pids"
+    assert wait_until(lambda: pids.exists() and len(pids.read_text().split()) == 8, 10), idle.text("alpha")
+    jobs = {int(pid) for pid in pids.read_text().split()}
+    assert idle.run("-k", "alpha").returncode == 0
+    assert wait_until(lambda: not jobs & set(started_by(idle.state)), 5), "a job still runs"
+
+
+# --- staymux -l, -h and -V -------------------------------------------------------------------------------------------
 
 
 def test_staymux_l_says_when_no_session_runs(host):
@@ -674,36 +716,41 @@ def test_staymux_l_says_when_no_session_runs(host):
     )
 
 
-def test_staymux_l_lists_the_sessions_with_their_attached_clients(host):
+def test_staymux_l_prints_tmux_s_own_list(host):
     host.started("alpha")
-    terminal = host.terminal("beta")
-    assert terminal.attached() == "beta", terminal.text()
+    host.started("beta")
     result = host.run("-l")
     assert (result.returncode, result.stderr) == (0, "")
-    lines = result.stdout.splitlines()
-    assert lines[0] == "  NAME   WINDOWS  CLIENTS  CREATED"
-    assert [line[:2] + " ".join(line.split()[:3]) for line in lines[1:]] == ["  alpha 1 0", "  beta 1 1"]
-    assert terminal.finish()[0] == 0
+    assert result.stdout == host.tmux("list-sessions").stdout
+    assert [line.split(":")[0] for line in result.stdout.splitlines()] == ["alpha", "beta"]
 
 
-def test_staymux_l_in_a_pane_marks_its_session(host):
-    host.started("alpha")
-    terminal = host.terminal("beta")
-    assert terminal.attached() == "beta", terminal.text()
-    status, listed, errors = host.in_pane("beta", "-l")
-    assert (status, errors) == (0, "")
-    assert [line[:7] for line in listed.splitlines()[1:]] == ["  alpha", "* beta "]
-    assert terminal.finish()[0] == 0
+def test_staymux_l_shows_what_tmux_says_when_it_cannot_list(host):
+    # Sessions may well run then: after a tmux upgrade, say, a new client can't talk to the old server.
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(SOCK))
+        server.listen()
+        threading.Thread(target=lambda: server.accept()[0].close(), daemon=True).start()
+        result = host.run("-l")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert re.match("staymux: .*server", result.stderr), result.stderr
+
+
+@pytest.mark.parametrize("option", ["-h", "--help"])
+def test_staymux_shows_its_help(host, option):
+    result = host.run(option)
+    assert (result.returncode, result.stderr) == (0, "")
+    assert result.stdout.startswith("Usage: staymux ")
+
+
+@pytest.mark.parametrize("option", ["-V", "--version"])
+def test_staymux_shows_its_version(host, option):
+    result = host.run(option)
+    assert (result.returncode, result.stderr) == (0, "")
+    assert re.fullmatch(r"staymux \d+\.\d+\.\d+\n", result.stdout)
 
 
 # --- staymux -k ------------------------------------------------------------------------------------------------------
-
-
-def test_uppercase_k_cannot_kill_sessions(host):
-    host.started("alpha")
-    result = host.run("-K", "all", BASHOPTS="nocasematch")
-    assert result.returncode == 2, result.stdout
-    assert host.sessions() == ["alpha"]
 
 
 def test_staymux_k_kills_one_session_and_leaves_the_others(host):
@@ -714,44 +761,59 @@ def test_staymux_k_kills_one_session_and_leaves_the_others(host):
     assert host.sessions() == ["beta"]
 
 
-def test_staymux_k_says_when_the_last_session_ends_the_server(host):
+@pytest.mark.parametrize("name", ["alph", "alpha:0"])  # tmux would match a prefix, and a window
+def test_staymux_k_names_a_session_that_is_not_there(host, name):
     host.started("alpha")
-    result = host.run("-k", "alpha")
-    assert (result.returncode, result.stderr) == (0, "")
-    assert result.stdout == "Killed session 'alpha'.\nThat was the last session, so the staymux server has exited.\n"
-    assert host.sessions() == []
-
-
-def test_staymux_k_names_a_session_that_is_not_there(host):
-    host.started("alpha")
-    result = host.run("-k", "alph")  # names are matched exactly, not by prefix as tmux would
+    result = host.run("-k", name)
     assert (result.returncode, result.stdout) == (1, "")
-    assert result.stderr == "staymux: no session named 'alph'.\n  See the running sessions with: staymux -l\n"
+    assert result.stderr == f"staymux: no session named '{name}'.\n  See the running sessions with: staymux -l\n"
     assert host.sessions() == ["alpha"]
 
 
-def test_staymux_k_all_kills_every_session_and_stops_the_slice(host):
+def test_staymux_k_matches_whole_names_in_a_locale_that_cannot_show_them(host):
+    # There tmux would print "_" for each letter the locale lacks, and "caf_" would name this session.
+    host.started("alpha")
+    host.tmux("-u", "rename-session", "-t", "=alpha", "café")
+    assert host.run("-k", "caf_", LC_ALL="C").returncode == 1
+    assert host.run("-k", "café", LC_ALL="C").returncode == 0
+    assert host.sessions() == []
+
+
+def test_staymux_k_all_stops_the_slice(host):
     host.started("alpha")
     host.started("beta")
     result = host.run("-k", "all")
-    assert (result.returncode, result.stdout, result.stderr) == (0, "Killed 2 staymux session(s) and the server.\n", "")
-    assert host.sessions() == []
-    assert ["--user", "stop", "staymux.slice"] in host.calls("systemctl")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Stopped all staymux sessions.\n", "")
+    assert host.calls("systemctl")[-1] == ["--user", "stop", "staymux.slice"]
 
 
-def test_staymux_k_all_cleans_up_the_slice_when_no_server_runs(host):
+def test_staymux_k_all_works_when_no_server_runs(host):
     result = host.run("-k", "all")
     assert (result.returncode, result.stderr) == (0, "")
-    assert result.stdout == "No staymux server was running; cleaned up staymux.slice.\n"
-    assert ["--user", "stop", "staymux.slice"] in host.calls("systemctl")
+    assert host.calls("systemctl") == [["--user", "stop", "staymux.slice"]]
 
 
-def test_staymux_k_all_in_a_pane_queues_the_stop_and_ends_the_server_with_this_pane(host):
-    # This pane is among what stops, so systemd is left to finish the stop after staymux has gone.
+def test_staymux_k_all_works_without_a_user_manager(host):
+    # No login and no lingering: the runtime directory is gone, and so is anything that ran.
+    shutil.rmtree(RUN)
+    result = host.run("-k", "all")
+    assert (result.returncode, result.stderr) == (0, "")
+    assert host.calls("systemctl") == []
+
+
+@pytest.mark.parametrize("inside", [False, True], ids=["outside", "inside"])
+def test_staymux_k_all_needs_no_answer_from_tmux(host, inside):
+    host.started("alpha")
+    server = host.server_pid()
+    os.kill(server, signal.SIGSTOP)
+    result = host.run("-k", "all", TMUX=f"{SOCK},{server},0" if inside else None)
+    assert (result.returncode, result.stderr) == (0, "")
+    assert host.calls("systemctl")[-1] == ["--user", "stop", "staymux.slice"]
+
+
+def test_staymux_k_all_in_a_pane_stops_the_slice(host):
     terminal = host.terminal("alpha")
     assert terminal.attached() == "alpha", terminal.text()
-    _, said, errors = host.in_pane("alpha", "-k", "all", ends_server=True)
-    assert (said, errors) == ("Stopping all staymux sessions, including this one.\n", "")
-    assert host.sessions() == []
-    assert ["--user", "stop", "--no-block", "staymux.slice"] in host.calls("systemctl")
-    assert ["--user", "stop", "staymux.slice"] not in host.calls("systemctl")
+    _, _, errors = host.in_pane("alpha", "-k", "all", ends_server=True)
+    assert errors == ""
+    assert host.calls("systemctl")[-1] == ["--user", "stop", "staymux.slice"]

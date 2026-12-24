@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run staymux's tests in a bubblewrap sandbox.
 
-    ./run-tests [PYTEST-ARG...]      every test, or those the arguments select: ./run-tests tests/test_start.py -k slice
+    ./run-tests [PYTEST-ARG...]      every test, or those the arguments select: ./run-tests -k slice
     ./run-tests -- COMMAND [ARG...]  any other command, such as a probe of a new fixture, in the same sandbox
 
 The command runs from the checkout, so give paths relative to it. It sees every file read-only, gets an empty

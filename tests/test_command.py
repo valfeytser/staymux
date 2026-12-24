@@ -672,6 +672,23 @@ def test_an_idle_logout_keeps_the_output_of_the_user_s_own_default_command(idle)
     assert wait_until(lambda: idle.text("alpha").count("own command $a\n") == 2, 5), idle.text("alpha")
 
 
+def test_shells_keep_the_user_s_own_variables(idle):
+    # staymux is the parent of each shell, so its own variables would replace the user's exported ones of that name.
+    names = ["SOCK", "VERSION", "SLICE", "SELF", "PANE_COMMAND", "command", "pid", "status", "channel"]
+    with (idle.home / ".tmux.conf").open("a") as conf:
+        conf.writelines(f"set-environment -g {name} mine\n" for name in names)
+        conf.write("set -g default-command 'env >> ~/environment; exec bash --login'\n")
+    terminal = idle.terminal("alpha")
+    assert terminal.attached() == "alpha", terminal.text()
+    assert wait_until(terminal.ended, 15), terminal.text()
+    idle.started("alpha")  # the shell that replaces an idle one gets them too
+
+    def kept():
+        return re.findall(r"^(\w+)=mine$", (idle.home / "environment").read_text(), re.M)
+
+    assert wait_until(lambda: sorted(kept()) == sorted(names * 2), 5), kept()
+
+
 def test_new_windows_get_a_plain_shell_after_staymux_ran_from_two_paths(idle, tmp_path):
     # Each path makes a pane command of its own, which the other must not take for the user's default-command.
     copy = tmp_path / "the user's copy"

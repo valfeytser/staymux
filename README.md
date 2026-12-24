@@ -8,11 +8,11 @@ staymux runs one private tmux server per user in a scope of the user's own syste
 
 The RHEL 8 (8.7 and later) and RHEL 9 STIGs end a login left idle for 10 minutes and kill the programs it started (`StopIdleSessionSec=600`: RHEL-08-020035, RHEL-09-412080). The RHEL 10 (V1R2), Ubuntu 22.04 (V2R9) and Ubuntu 24.04 (V1R6) STIGs have no such rule. All five set `ClientAliveInterval 600` and `ClientAliveCountMax 1` for SSH, which drop a connection whose client stops answering, and with it the job running in that connection's shell. A job running in staymux survives both.
 
-`TMOUT`, which these STIGs also set, still closes a shell left idle at its prompt, in staymux as anywhere else.
+`TMOUT`, which these STIGs also set, still logs out a shell left idle at its prompt. In staymux the window and its output stay, and `staymux NAME` starts a fresh shell below them.
 
 ## Install
 
-Needs bash 4.4+, tmux 2.7+, systemd 238+ (230+ on cgroup v1 hosts), util-linux and coreutils.
+Needs bash 4.4+, tmux 2.7+, systemd 238+ (230+ on cgroup v1 hosts), util-linux, coreutils, grep and procps.
 
 ```
 sudo install -m 755 staymux /usr/local/bin/staymux

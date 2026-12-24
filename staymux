@@ -53,7 +53,8 @@ note() {
 die() { note "$@"; exit 1; }
 usage_error() { note "$1" 'Run "staymux -h" for usage.'; exit 2; }
 
-tmx() { tmux -S "$SOCK" "$@"; }
+# -u: in another locale tmux would print "_" for each non-ASCII letter of a name.
+tmx() { tmux -u -S "$SOCK" "$@"; }
 
 setup() {
     local cmd known

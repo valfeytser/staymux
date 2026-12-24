@@ -770,6 +770,15 @@ def test_staymux_k_names_a_session_that_is_not_there(host, name):
     assert host.sessions() == ["alpha"]
 
 
+def test_staymux_k_matches_whole_names_in_a_locale_that_cannot_show_them(host):
+    # There tmux would print "_" for each letter the locale lacks, and "caf_" would name this session.
+    host.started("alpha")
+    host.tmux("-u", "rename-session", "-t", "=alpha", "café")
+    assert host.run("-k", "caf_", LC_ALL="C").returncode == 1
+    assert host.run("-k", "café", LC_ALL="C").returncode == 0
+    assert host.sessions() == []
+
+
 def test_staymux_k_all_stops_the_slice(host):
     host.started("alpha")
     host.started("beta")

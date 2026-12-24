@@ -662,13 +662,14 @@ def test_a_pane_that_two_terminals_reopen_at_once_still_waits_after_its_next_idl
 
 
 def test_an_idle_logout_keeps_the_output_of_the_user_s_own_default_command(idle):
+    # Its variables too: some versions of tmux print an option's $NAME as \$NAME, which a shell doesn't expand.
     with (idle.home / ".tmux.conf").open("a") as conf:
-        conf.write("set -g default-command 'echo own command; exec bash --login'\n")
+        conf.write(r"""set -g default-command 'a=own _b=com; echo "$a ${_b}mand \$a"; exec bash --login'""" + "\n")
     terminal = idle.terminal("alpha")
     assert terminal.attached() == "alpha", terminal.text()
     assert wait_until(terminal.ended, 15), terminal.text()
     idle.started("alpha")
-    assert wait_until(lambda: idle.text("alpha").count("own command") == 2, 5), idle.text("alpha")
+    assert wait_until(lambda: idle.text("alpha").count("own command $a\n") == 2, 5), idle.text("alpha")
 
 
 def test_new_windows_get_a_plain_shell_after_staymux_ran_from_two_paths(idle, tmp_path):

@@ -56,6 +56,18 @@ usage_error() { note "$1" 'Run "staymux -h" for usage.'; exit 2; }
 # -u: in another locale tmux would print "_" for each non-ASCII letter of a name.
 tmx() { tmux -u -S "$SOCK" "$@"; }
 
+# Print the global tmux option $1, if it is set.
+option() {
+    local value char
+    value=$(tmx show-options -gqv "$1")
+    # tmux 3.3 and 3.4 print the "$" of "$NAME" and "${NAME}" as "\$".
+    # shellcheck disable=SC2016  # the $x is for tmux to print
+    if [[ $(tmx display-message -p '$x') == '\$x' ]]; then
+        for char in {A..Z} {a..z} _ '{'; do value=${value//"\\\$$char"/"\$$char"}; done
+    fi
+    printf '%s' "$value"
+}
+
 setup() {
     local cmd known
     ((EUID != 0)) || die "refusing to run as root." "Run staymux as your own user, and sudo inside it."
@@ -179,8 +191,9 @@ detach_if_idle() {
 # hold_pane takes over and the pane stays.
 pane_shell() {
     local command pid status=0 channel
-    command=$(tmux show-options -gv default-command)
-    [[ $command != *--pane-shell* ]] || command=$(tmux show-options -gqv @staymux-command)
+    SOCK=${TMUX%,*,*}
+    command=$(option default-command)
+    [[ $command != *--pane-shell* ]] || command=$(option @staymux-command)
     # In the background, so that this function can act on a hangup at once.
     (
         trap - INT QUIT
@@ -231,7 +244,7 @@ wake_panes() {
 # here, perhaps by a staymux installed elsewhere.
 set_pane_command() {
     local command
-    command=$(tmx show-options -gv default-command)
+    command=$(option default-command)
     [[ $command == *--pane-shell* ]] || tmx set-option -g @staymux-command "$command"
     tmx set-option -g default-command "$PANE_COMMAND"
 }
